@@ -1,0 +1,25 @@
+import type { SecretLetter } from './types';
+
+export const COMMISSION_INR = 1 as const;
+export const DELIVERY_FEE_INR = 5 as const;
+export const PICKUP_FEE_INR = 0 as const;
+
+export const RETAILER_FREEZE_DUES_THRESHOLD_INR = 20;
+export const RETAILER_HEARTBEAT_TTL_MS = 3 * 60 * 1000; // 3 minutes
+export const ORDER_EXPIRY_MS = 20 * 60 * 1000; // 20 minutes
+export const BUYER_RECEIVED_FALLBACK_MS = 3 * 60 * 1000; // 3 minutes
+export const BUYER_NOT_RESPONDING_FALLBACK_MS = 5 * 60 * 1000; // 5 minutes
+export const STRIKE_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const BUYER_FREEZE_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const BUYER_FREEZE_STRIKE_THRESHOLD = 2;
+export const BUYER_REFUSAL_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const SELLER_REFUSAL_FLAG_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const SELLER_REFUSAL_FLAG_THRESHOLD = 3;
+
+export const MAX_WRONG_SECRET_ATTEMPTS = 2;
+export const RECENT_SELLER_ROOMS_LIMIT = 3;
+
+export const STREAK_REWARD_THRESHOLD = 20;
+export const REWARD_SELLER_CREDIT_INR = 10;
+
+export const SECRET_LETTERS: readonly SecretLetter[] = ['A', 'K', 'P', 'T'] as const;

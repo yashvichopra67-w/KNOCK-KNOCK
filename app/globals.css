@@ -1,26 +1,52 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --hd-bg: #F7F8FA;
+  --hd-surface: #FFFFFF;
+  --hd-text: #1C1C1C;
+  --hd-text-muted: #666666;
+  --hd-border: #E5E7EB;
+  --hd-brand: #F8CB46;
+  --hd-brand-text: #1C1C1C;
+  --hd-action: #0C831F;
+  --hd-action-text: #FFFFFF;
+  --hd-highlight: #F8CB46;
+  --hd-highlight-text: #1C1C1C;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --hd-bg: #0B1120;
+  --hd-surface: #131C31;
+  --hd-text: #F1F5F9;
+  --hd-text-muted: #94A3B8;
+  --hd-border: #1E293B;
+  --hd-brand: #131C31;
+  --hd-brand-text: #F1F5F9;
+  --hd-action: #06B6D4;
+  --hd-action-text: #0B1120;
+  --hd-highlight: #F59E0B;
+  --hd-highlight-text: #0B1120;
+  color-scheme: dark;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-background: var(--hd-bg);
+  --color-foreground: var(--hd-text);
+  --color-surface: var(--hd-surface);
+  --color-muted: var(--hd-text-muted);
+  --color-border: var(--hd-border);
+  --color-brand: var(--hd-brand);
+  --color-action: var(--hd-action);
+  --color-highlight: var(--hd-highlight);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
-}
-
+html,
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--hd-bg);
+  color: var(--hd-text);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
 }

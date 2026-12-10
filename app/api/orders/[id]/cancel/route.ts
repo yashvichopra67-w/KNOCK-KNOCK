@@ -1,0 +1,17 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getEngine } from '@/lib/server/engine-instance';
+import { jsonError } from '@/lib/server/api-response';
+
+export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await context.params;
+    const body = await req.json();
+    const result = await getEngine().cancelOrderByBuyer(id, body.device_id);
+    return NextResponse.json(result);
+  } catch (err) {
+    return jsonError(err);
+  }
+}
