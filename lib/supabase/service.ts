@@ -1,23 +1,33 @@
 import {
   MAX_WRONG_SECRET_ATTEMPTS,
-  RETAILER_FREEZE_DUES_THRESHOLD_INR,
+  OTP_EXPIRY_MS,
+  OTP_MAX_ATTEMPTS,
   SELLER_REFUSAL_FLAG_THRESHOLD,
   SELLER_REFUSAL_FLAG_WINDOW_MS,
 } from '@/lib/engine/constants';
-import { hashPin, verifyPin } from '@/lib/engine/crypto';
+import {
+  generateId,
+  generateOtpCode,
+  hashPin,
+  normalizePhoneNumber,
+  verifyPin,
+} from '@/lib/engine/crypto';
 import { EngineError, type EngineErrorCode } from '@/lib/engine/errors';
-import type {
-  AdminRetailerSummary,
-  BuyerNotRespondingResult,
-  CatalogProductView,
-  RefusalRerouteResult,
-  VerifyHandoverResult,
+import {
+  toPublicRetailerView,
+  type AdminRetailerSummary,
+  type BuyerNotRespondingResult,
+  type CatalogProductView,
+  type RefusalRerouteResult,
+  type SellerProductView,
+  type VerifyHandoverResult,
 } from '@/lib/engine/engine';
 import type {
   BuyerOrderView,
   ConsumerDevice,
   Order,
   OrderItem,
+  PhoneOtpChallenge,
   PlaceOrderInput,
   Product,
   ProductCategory,
@@ -30,6 +40,7 @@ import type {
   SecretLetter,
   SellerOrderView,
   SellerRefusalLog,
+  StorefrontListing,
   Timestamp,
 } from '@/lib/engine/types';
 import { getSupabaseAdminClient } from './server';
@@ -107,10 +118,11 @@ function mapRpcError(error: {
 }
 
 function toPublicRetailer(r: Retailer): PublicRetailerView {
-  return {
+  return toPublicRetailerView({
     ...r,
-    is_frozen: r.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR,
-  };
+    billing_cycle_started_at:
+      r.billing_cycle_started_at ?? new Date().toISOString(),
+  });
 }
 
 export class SupabaseHostelDropService {
@@ -143,6 +155,7 @@ export class SupabaseHostelDropService {
 
   async getPublicCatalogSummary(): Promise<{
     products: CatalogProductView[];
+    listings: StorefrontListing[];
     online_sellers_count: number;
     eligible_sellers_count: number;
     delivery_sellers_count: number;
@@ -152,10 +165,176 @@ export class SupabaseHostelDropService {
     if (error) mapRpcError(error);
     return data as {
       products: CatalogProductView[];
+      listings: StorefrontListing[];
       online_sellers_count: number;
       eligible_sellers_count: number;
       delivery_sellers_count: number;
     };
+  }
+
+  async requestPhoneOtp(
+    role: 'buyer' | 'retailer',
+    rawPhone: string
+  ): Promise<{
+    challenge_id: string;
+    phone_number: string;
+    expires_at: Timestamp;
+    otp: string;
+  }> {
+    const phoneNumber = normalizePhoneNumber(rawPhone);
+    const otp = generateOtpCode();
+    const nowMs = Date.now();
+    const challenge: PhoneOtpChallenge = {
+      id: generateId('otp'),
+      role,
+      phone_number: phoneNumber,
+      otp_hash: hashPin(otp, 6),
+      attempts: 0,
+      expires_at: new Date(nowMs + OTP_EXPIRY_MS).toISOString(),
+      verified_at: null,
+      created_at: new Date(nowMs).toISOString(),
+    };
+
+    const supabase = getSupabaseAdminClient();
+    const { error } = await supabase
+      .from('phone_otp_challenges')
+      .insert(challenge);
+    if (error) throw new Error(error.message);
+
+    return {
+      challenge_id: challenge.id,
+      phone_number: phoneNumber,
+      expires_at: challenge.expires_at,
+      otp,
+    };
+  }
+
+  async verifyPhoneOtp(input: {
+    challenge_id: string;
+    role: 'buyer' | 'retailer';
+    phone_number: string;
+    otp: string;
+  }): Promise<{ phone_number: string; verified_at: Timestamp }> {
+    const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const otp = input.otp.trim();
+    if (!/^\d{6}$/.test(otp)) {
+      throw new EngineError('INVALID_INPUT', 'Enter the 6-digit OTP.');
+    }
+
+    const supabase = getSupabaseAdminClient();
+    const { data: row, error } = await supabase
+      .from('phone_otp_challenges')
+      .select('*')
+      .eq('id', input.challenge_id.trim())
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    const challenge = row as PhoneOtpChallenge | null;
+    if (
+      !challenge ||
+      challenge.role !== input.role ||
+      challenge.phone_number !== phoneNumber
+    ) {
+      throw new EngineError(
+        'INVALID_CREDENTIALS',
+        'OTP challenge not found for this phone number. Request a new OTP.'
+      );
+    }
+    if (challenge.verified_at) {
+      return { phone_number: phoneNumber, verified_at: challenge.verified_at };
+    }
+    if (new Date(challenge.expires_at).getTime() <= Date.now()) {
+      throw new EngineError(
+        'INVALID_CREDENTIALS',
+        'OTP has expired. Please request a new one.'
+      );
+    }
+    if (challenge.attempts >= OTP_MAX_ATTEMPTS) {
+      throw new EngineError(
+        'RATE_LIMITED',
+        'Too many wrong OTP attempts. Request a new OTP.'
+      );
+    }
+
+    if (!verifyPin(otp, challenge.otp_hash)) {
+      await supabase
+        .from('phone_otp_challenges')
+        .update({ attempts: challenge.attempts + 1 })
+        .eq('id', challenge.id);
+      throw new EngineError('INVALID_CREDENTIALS', 'Incorrect OTP code.');
+    }
+
+    const verifiedAt = new Date().toISOString();
+    await supabase
+      .from('phone_otp_challenges')
+      .update({ verified_at: verifiedAt })
+      .eq('id', challenge.id);
+
+    return { phone_number: phoneNumber, verified_at: verifiedAt };
+  }
+
+  async registerBuyerWithPhone(input: {
+    phone_number: string;
+    preferred_device_id?: string;
+  }): Promise<ConsumerDevice> {
+    const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const nowIso = new Date().toISOString();
+    const supabase = getSupabaseAdminClient();
+
+    const { data: byPhone, error: phoneErr } = await supabase
+      .from('consumer_devices')
+      .select('*')
+      .eq('phone_number', phoneNumber)
+      .maybeSingle();
+    if (phoneErr) throw new Error(phoneErr.message);
+
+    if (byPhone) {
+      const existing = byPhone as ConsumerDevice;
+      if (!existing.phone_verified_at) {
+        const { data: updated, error: updErr } = await supabase
+          .from('consumer_devices')
+          .update({ phone_verified_at: nowIso })
+          .eq('device_id', existing.device_id)
+          .select('*')
+          .single();
+        if (updErr) throw new Error(updErr.message);
+        return updated as ConsumerDevice;
+      }
+      return existing;
+    }
+
+    const targetId = input.preferred_device_id?.trim() || generateId('dev');
+    const { data: byDevice, error: devErr } = await supabase
+      .from('consumer_devices')
+      .select('*')
+      .eq('device_id', targetId)
+      .maybeSingle();
+    if (devErr) throw new Error(devErr.message);
+
+    if (byDevice) {
+      const { data: updated, error: updErr } = await supabase
+        .from('consumer_devices')
+        .update({ phone_number: phoneNumber, phone_verified_at: nowIso })
+        .eq('device_id', targetId)
+        .select('*')
+        .single();
+      if (updErr) throw new Error(updErr.message);
+      return updated as ConsumerDevice;
+    }
+
+    const { data: inserted, error: insErr } = await supabase
+      .from('consumer_devices')
+      .insert({
+        device_id: targetId,
+        phone_number: phoneNumber,
+        phone_verified_at: nowIso,
+        is_blocked: false,
+        blocked_reason: null,
+      })
+      .select('*')
+      .single();
+    if (insErr) throw new Error(insErr.message);
+    return inserted as ConsumerDevice;
   }
 
   async getMyActiveOrder(deviceId: string): Promise<BuyerOrderView | null> {
@@ -195,11 +374,26 @@ export class SupabaseHostelDropService {
       p_consumer_room: input.consumer_room ?? null,
       p_excluded_rooms: input.excluded_rooms ?? [],
       p_rerouted_from_order_id: input.rerouted_from_order_id ?? null,
+      p_target_retailer_room: input.target_retailer_room ?? null,
     });
     if (error) mapRpcError(error);
     const view = data as BuyerOrderView;
     this.notifyRetailerRoom(view.order.retailer_room, 'new_order');
     return view;
+  }
+
+  async acceptOrderBySeller(
+    orderId: string,
+    retailerRoom: string
+  ): Promise<{ order: Order }> {
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase.rpc('accept_order_seller', {
+      p_order_id: orderId,
+      p_retailer_room: retailerRoom,
+    });
+    if (error) mapRpcError(error);
+    this.notifyRetailerRoom(retailerRoom, 'order_updated');
+    return data as { order: Order };
   }
 
   async verifyHandover(
@@ -326,12 +520,16 @@ export class SupabaseHostelDropService {
     seller_name: string;
     upi_id: string;
     pin: string;
+    phone_number?: string;
     offers_delivery?: boolean;
   }): Promise<PublicRetailerView> {
     const roomNumber = input.room_number.trim();
     const sellerName = input.seller_name.trim();
     const upiId = input.upi_id.trim();
     const pin = input.pin.trim();
+    const phoneNumber = input.phone_number?.trim()
+      ? normalizePhoneNumber(input.phone_number)
+      : null;
 
     if (!roomNumber) {
       throw new EngineError('INVALID_INPUT', 'Room number is required.');
@@ -356,6 +554,7 @@ export class SupabaseHostelDropService {
       p_upi_id: upiId,
       p_pin_hash: hashPin(pin),
       p_offers_delivery: Boolean(input.offers_delivery),
+      p_phone_number: phoneNumber,
     });
     if (error) mapRpcError(error);
     return data as PublicRetailerView;
@@ -365,8 +564,8 @@ export class SupabaseHostelDropService {
     roomNumber: string,
     pin: string
   ): Promise<PublicRetailerView> {
-    const cleanRoom = roomNumber.trim();
-    if (!cleanRoom || !pin) {
+    const cleanInput = roomNumber.trim();
+    if (!cleanInput || !pin) {
       throw new EngineError(
         'INVALID_CREDENTIALS',
         'Invalid room number or PIN.'
@@ -374,21 +573,39 @@ export class SupabaseHostelDropService {
     }
 
     const supabase = getSupabaseAdminClient();
-    const [{ data: retailer, error: retErr }, { data: cred, error: credErr }] =
-      await Promise.all([
-        supabase
+    let targetRoom = cleanInput;
+
+    const { data: directRetailer, error: retErr } = await supabase
+      .from('retailers')
+      .select('*')
+      .eq('room_number', cleanInput)
+      .maybeSingle();
+    if (retErr) throw new Error(retErr.message);
+
+    let retailer = directRetailer as Retailer | null;
+    if (!retailer && /^\+?\d{10,15}$/.test(cleanInput.replace(/[\s\-()]/g, ''))) {
+      try {
+        const normalizedPhone = normalizePhoneNumber(cleanInput);
+        const { data: byPhone, error: phoneErr } = await supabase
           .from('retailers')
           .select('*')
-          .eq('room_number', cleanRoom)
-          .maybeSingle(),
-        supabase
-          .from('retailer_credentials')
-          .select('room_number, pin_hash')
-          .eq('room_number', cleanRoom)
-          .maybeSingle(),
-      ]);
+          .eq('phone_number', normalizedPhone)
+          .maybeSingle();
+        if (phoneErr) throw new Error(phoneErr.message);
+        if (byPhone) {
+          retailer = byPhone as Retailer;
+          targetRoom = retailer.room_number;
+        }
+      } catch {
+        // Ignore phone normalization error
+      }
+    }
 
-    if (retErr) throw new Error(retErr.message);
+    const { data: cred, error: credErr } = await supabase
+      .from('retailer_credentials')
+      .select('room_number, pin_hash')
+      .eq('room_number', targetRoom)
+      .maybeSingle();
     if (credErr) throw new Error(credErr.message);
 
     if (!retailer || !cred || !verifyPin(pin, cred.pin_hash)) {
@@ -398,7 +615,7 @@ export class SupabaseHostelDropService {
       );
     }
 
-    return this.heartbeatRetailer(cleanRoom);
+    return this.heartbeatRetailer(targetRoom);
   }
 
   async heartbeatRetailer(roomNumber: string): Promise<PublicRetailerView> {
@@ -434,21 +651,78 @@ export class SupabaseHostelDropService {
   async updateRetailerStock(
     roomNumber: string,
     productId: string,
-    quantity: number
+    quantity: number,
+    patch?: { price_inr?: number | null; image_url?: string | null }
   ): Promise<RetailerStock> {
     const supabase = getSupabaseAdminClient();
     const { data, error } = await supabase.rpc('retailer_set_stock', {
       p_product_id: productId,
       p_quantity: quantity,
       p_retailer_room: roomNumber,
+      p_price_inr:
+        patch?.price_inr !== undefined && patch.price_inr !== null
+          ? Math.round(patch.price_inr)
+          : null,
+      p_image_url: patch?.image_url !== undefined ? patch.image_url : null,
     });
     if (error) mapRpcError(error);
     return data as RetailerStock;
   }
 
+  async createRetailerProduct(
+    roomNumber: string,
+    input: {
+      name: string;
+      category: ProductCategory;
+      price_inr: number;
+      quantity?: number;
+      image_url?: string;
+    }
+  ): Promise<{ product: Product; stock: RetailerStock }> {
+    const cleanName = input.name.trim();
+    if (!cleanName) {
+      throw new EngineError('INVALID_INPUT', 'Product name is required.');
+    }
+    if (!Number.isFinite(input.price_inr) || input.price_inr <= 0) {
+      throw new EngineError('INVALID_INPUT', 'Price must be a positive number.');
+    }
+    const qty = Math.max(0, Math.floor(input.quantity ?? 1));
+    const roundedPrice = Math.round(input.price_inr);
+    const baseSlug = cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+    const productId = `${baseSlug || 'item'}-${roomNumber.toLowerCase()}-${Date.now().toString(36)}`;
+
+    const supabase = getSupabaseAdminClient();
+    const { data: prodData, error: prodErr } = await supabase
+      .from('products')
+      .insert({
+        id: productId,
+        name: cleanName,
+        category: input.category,
+        uniform_price_inr: roundedPrice,
+        image_url: input.image_url?.trim() || '',
+        icon_key: input.category,
+        is_active: true,
+        needs_admin_audit: false,
+        created_by_room: roomNumber,
+        is_removed: false,
+      })
+      .select('*')
+      .single();
+    if (prodErr) throw new Error(prodErr.message);
+
+    const stock = await this.updateRetailerStock(roomNumber, productId, qty, {
+      price_inr: roundedPrice,
+      image_url: input.image_url?.trim() || null,
+    });
+    return { product: prodData as Product, stock };
+  }
+
   async getSellerDashboardData(roomNumber: string): Promise<{
     retailer: PublicRetailerView;
-    products: Array<Product & { quantity: number }>;
+    products: SellerProductView[];
     active_order: SellerOrderView | null;
     recent_orders: SellerOrderView[];
     reward_claims: RewardClaim[];
@@ -460,7 +734,7 @@ export class SupabaseHostelDropService {
     if (error) mapRpcError(error);
     return data as {
       retailer: PublicRetailerView;
-      products: Array<Product & { quantity: number }>;
+      products: SellerProductView[];
       active_order: SellerOrderView | null;
       recent_orders: SellerOrderView[];
       reward_claims: RewardClaim[];
@@ -469,6 +743,7 @@ export class SupabaseHostelDropService {
 
   async getAdminDashboardData(): Promise<{
     retailers: AdminRetailerSummary[];
+    consumers: ConsumerDevice[];
     flagged_orders: SellerOrderView[];
     recent_orders: SellerOrderView[];
     refusal_logs: SellerRefusalLog[];
@@ -480,6 +755,7 @@ export class SupabaseHostelDropService {
     const supabase = getSupabaseAdminClient();
     const [
       { data: retailers, error: retErr },
+      { data: consumers, error: conErr },
       { data: orders, error: ordErr },
       { data: flaggedOrders, error: flaggedErr },
       { data: refusalLogs, error: refErr },
@@ -487,6 +763,7 @@ export class SupabaseHostelDropService {
       { data: rewardClaims, error: claimErr },
     ] = await Promise.all([
       supabase.from('retailers').select('*').order('room_number', { ascending: true }),
+      supabase.from('consumer_devices').select('*'),
       supabase
         .from('orders')
         .select('*')
@@ -505,6 +782,7 @@ export class SupabaseHostelDropService {
       supabase
         .from('products')
         .select('*')
+        .eq('is_removed', false)
         .order('category', { ascending: true })
         .order('name', { ascending: true }),
       supabase
@@ -515,6 +793,7 @@ export class SupabaseHostelDropService {
     ]);
 
     if (retErr) throw new Error(retErr.message);
+    if (conErr) throw new Error(conErr.message);
     if (ordErr) throw new Error(ordErr.message);
     if (flaggedErr) throw new Error(flaggedErr.message);
     if (refErr) throw new Error(refErr.message);
@@ -583,6 +862,11 @@ export class SupabaseHostelDropService {
 
     return {
       retailers: adminRetailers,
+      consumers: ((consumers ?? []) as ConsumerDevice[]).sort((a, b) =>
+        (a.phone_number ?? a.device_id).localeCompare(
+          b.phone_number ?? b.device_id
+        )
+      ),
       flagged_orders: orderViews.filter((v) => v.order.is_flagged),
       recent_orders: orderViews,
       refusal_logs: (refusalLogs ?? []) as SellerRefusalLog[],
@@ -626,6 +910,64 @@ export class SupabaseHostelDropService {
     }
     this.notifyRetailerRoom(roomNumber, 'profile_updated');
     return toPublicRetailer(data as Retailer);
+  }
+
+  async setRetailerBlocked(
+    roomNumber: string,
+    blocked: boolean,
+    reason?: string | null
+  ): Promise<PublicRetailerView> {
+    const supabase = getSupabaseAdminClient();
+    const patch: Record<string, unknown> = {
+      is_blocked: blocked,
+      blocked_reason: blocked ? reason?.trim() || 'Blocked by Admin' : null,
+    };
+    if (blocked) {
+      patch.is_open = false;
+    }
+    const { data, error } = await supabase
+      .from('retailers')
+      .update(patch)
+      .eq('room_number', roomNumber)
+      .select('*')
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new EngineError(
+        'RETAILER_NOT_FOUND',
+        `Retailer room ${roomNumber} not found.`
+      );
+    }
+    this.notifyRetailerRoom(roomNumber, 'profile_updated');
+    return toPublicRetailer(data as Retailer);
+  }
+
+  async setConsumerBlocked(
+    deviceId: string,
+    blocked: boolean,
+    reason?: string | null
+  ): Promise<ConsumerDevice> {
+    const supabase = getSupabaseAdminClient();
+    const patch: Record<string, unknown> = {
+      is_blocked: blocked,
+      blocked_reason: blocked ? reason?.trim() || 'Blocked by Admin' : null,
+    };
+    if (!blocked) {
+      patch.frozen_until = null;
+    }
+    const { data, error } = await supabase
+      .from('consumer_devices')
+      .update(patch)
+      .eq('device_id', deviceId.trim())
+      .select('*')
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new EngineError('INVALID_INPUT', `Buyer '${deviceId}' not found.`);
+    }
+    return data as ConsumerDevice;
   }
 
   async clearOrderFlag(orderId: string): Promise<Order> {
@@ -680,8 +1022,10 @@ export class SupabaseHostelDropService {
       uniform_price_inr: Math.round(input.uniform_price_inr),
       image_url: input.image_url?.trim() || '',
       icon_key: input.icon_key?.trim() || input.category,
-      is_active: input.is_active ?? false,
-      needs_admin_audit: true,
+      is_active: input.is_active ?? true,
+      needs_admin_audit: false,
+      created_by_room: null,
+      is_removed: false,
     };
 
     const supabase = getSupabaseAdminClient();
@@ -703,6 +1047,7 @@ export class SupabaseHostelDropService {
       uniform_price_inr?: number;
       name?: string;
       image_url?: string;
+      is_removed?: boolean;
     }
   ): Promise<Product> {
     if (
@@ -731,6 +1076,7 @@ export class SupabaseHostelDropService {
     const updatePatch: Partial<Product> = {
       is_active: patch.is_active ?? current.is_active,
       needs_admin_audit: patch.needs_admin_audit ?? current.needs_admin_audit,
+      is_removed: patch.is_removed ?? current.is_removed ?? false,
       uniform_price_inr:
         patch.uniform_price_inr !== undefined
           ? Math.round(patch.uniform_price_inr)
@@ -749,6 +1095,71 @@ export class SupabaseHostelDropService {
 
     if (error) throw new Error(error.message);
     return data as Product;
+  }
+
+  async removeProductByAdmin(productId: string): Promise<Product> {
+    return this.auditProduct(productId, {
+      is_active: false,
+      is_removed: true,
+    });
+  }
+
+  async uploadRetailerListingImage(
+    roomNumber: string,
+    productId: string,
+    bytes: Buffer,
+    contentType: string
+  ): Promise<RetailerStock> {
+    const supabase = getSupabaseAdminClient();
+    const extMap: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/svg+xml': 'svg',
+    };
+    const ext = extMap[contentType] ?? 'png';
+    const objectPath = `retailers/${roomNumber}/${productId}-${Date.now()}.${ext}`;
+
+    const { data: buckets } = await supabase.storage.listBuckets();
+    if (!(buckets ?? []).some((b) => b.id === 'product-images')) {
+      await supabase.storage.createBucket('product-images', {
+        public: true,
+        fileSizeLimit: 2 * 1024 * 1024,
+        allowedMimeTypes: [
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/svg+xml',
+        ],
+      });
+    }
+
+    const { error: uploadErr } = await supabase.storage
+      .from('product-images')
+      .upload(objectPath, bytes, { contentType, upsert: true });
+    if (uploadErr) {
+      throw new Error(`Storage upload failed: ${uploadErr.message}`);
+    }
+
+    const { data: publicUrlData } = supabase.storage
+      .from('product-images')
+      .getPublicUrl(objectPath);
+
+    const { data: curStock } = await supabase
+      .from('retailer_stock')
+      .select('quantity')
+      .eq('retailer_room', roomNumber)
+      .eq('product_id', productId)
+      .maybeSingle();
+
+    return this.updateRetailerStock(
+      roomNumber,
+      productId,
+      (curStock?.quantity as number | undefined) ?? 0,
+      { image_url: publicUrlData.publicUrl }
+    );
   }
 
   async uploadProductImageBytes(

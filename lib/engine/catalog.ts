@@ -154,5 +154,9 @@ export const MASTER_CATALOG: readonly Product[] = [
 ] as const;
 
 export function createInitialProducts(): Product[] {
-  return MASTER_CATALOG.map((item) => ({ ...item }));
+  return MASTER_CATALOG.map((item) => ({
+    ...item,
+    created_by_room: null,
+    is_removed: false,
+  }));
 }

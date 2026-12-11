@@ -27,19 +27,23 @@ ON CONFLICT (id) DO UPDATE SET
   is_active = EXCLUDED.is_active,
   needs_admin_audit = EXCLUDED.needs_admin_audit;
 
-INSERT INTO public.retailers (room_number, seller_name, upi_id, is_open, offers_delivery, unpaid_dues_inr, credit_balance_inr, closed_until, last_seen, last_assigned_at, completed_orders_count)
+INSERT INTO public.retailers (room_number, seller_name, upi_id, phone_number, phone_verified_at, is_open, offers_delivery, unpaid_dues_inr, credit_balance_inr, billing_cycle_started_at, is_blocked, closed_until, last_seen, last_assigned_at, completed_orders_count)
 VALUES
-  ('101', 'Aarav', 'aarav101@upi', true, true, 0, 0, NULL, now(), NULL, 0),
-  ('204', 'Kabir', 'kabir204@upi', true, false, 5, 0, NULL, now(), NULL, 0),
-  ('308', 'Meera', 'meera308@upi', true, true, 0, 2, NULL, now(), NULL, 0),
-  ('412', 'Rohan', 'rohan412@upi', false, true, 20, 0, NULL, now(), NULL, 0)
+  ('101', 'Aarav', 'aarav101@upi', '+919800000101', now(), true, true, 0, 0, now(), false, NULL, now(), NULL, 0),
+  ('204', 'Kabir', 'kabir204@upi', '+919800000204', now(), true, false, 5, 0, now(), false, NULL, now(), NULL, 0),
+  ('308', 'Meera', 'meera308@upi', '+919800000308', now(), true, true, 0, 2, now(), false, NULL, now(), NULL, 0),
+  ('412', 'Rohan', 'rohan412@upi', '+919800000412', now(), false, true, 20, 0, now() - interval '8 days', false, NULL, now(), NULL, 0)
 ON CONFLICT (room_number) DO UPDATE SET
   seller_name = EXCLUDED.seller_name,
   upi_id = EXCLUDED.upi_id,
+  phone_number = EXCLUDED.phone_number,
+  phone_verified_at = EXCLUDED.phone_verified_at,
   is_open = EXCLUDED.is_open,
   offers_delivery = EXCLUDED.offers_delivery,
   unpaid_dues_inr = EXCLUDED.unpaid_dues_inr,
   credit_balance_inr = EXCLUDED.credit_balance_inr,
+  billing_cycle_started_at = EXCLUDED.billing_cycle_started_at,
+  is_blocked = EXCLUDED.is_blocked,
   last_seen = now();
 
 -- Store bcrypt-hashed PINs in isolated retailer_credentials table

@@ -2,14 +2,17 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
-  Product,
   ProductCategory,
   PublicRetailerView,
   RewardClaim,
   SecretLetter,
   SellerOrderView,
 } from '@/lib/engine/types';
-import { RETAILER_FREEZE_DUES_THRESHOLD_INR } from '@/lib/engine/constants';
+import type { SellerProductView } from '@/lib/engine/engine';
+import {
+  SELLER_ALERT_CHIME_DURATION_MS,
+  WEEKLY_KHATA_CYCLE_DAYS,
+} from '@/lib/engine/constants';
 import { formatCountdown, formatISTDateTime, formatISTTime } from '@/lib/format';
 import {
   getSupabaseBrowserClient,
@@ -29,7 +32,7 @@ interface SavedSellerEntry {
 
 interface SellerDashboardPayload {
   retailer: PublicRetailerView;
-  products: Array<Product & { quantity: number }>;
+  products: SellerProductView[];
   active_order: SellerOrderView | null;
   recent_orders: SellerOrderView[];
   reward_claims: RewardClaim[];
@@ -51,7 +54,7 @@ function playNotificationChime(ctx: AudioContext | null) {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(freq, now + idx * 0.14);
       gain.gain.setValueAtTime(0.001, now + idx * 0.14);
-      gain.gain.exponentialRampToValueAtTime(0.22, now + idx * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.24, now + idx * 0.14 + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.28);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -70,8 +73,16 @@ export function SellerApp() {
   const [regRoom, setRegRoom] = useState('');
   const [regName, setRegName] = useState('');
   const [regUpi, setRegUpi] = useState('');
+  const [regPhone, setRegPhone] = useState('');
+  const [regOtp, setRegOtp] = useState('');
+  const [regOtpChallengeId, setRegOtpChallengeId] = useState<string | null>(
+    null
+  );
+  const [regOtpNormalizedPhone, setRegOtpNormalizedPhone] = useState('');
+  const [regDevOtpHint, setRegDevOtpHint] = useState<string | null>(null);
   const [regPin, setRegPin] = useState('');
   const [regOffersDelivery, setRegOffersDelivery] = useState(false);
+
   const [loggedInRoom, setLoggedInRoom] = useState<string | null>(null);
   const [recentSellers, setRecentSellers] = useState<SavedSellerEntry[]>([]);
   const [realtimeToken, setRealtimeToken] = useState<string | null>(null);
@@ -81,13 +92,23 @@ export function SellerApp() {
   );
   const [upiDraft, setUpiDraft] = useState('');
   const [stockDrafts, setStockDrafts] = useState<Record<string, number>>({});
-  const [suggestName, setSuggestName] = useState('');
-  const [suggestCategory, setSuggestCategory] =
+  const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
+
+  // Self-serve product creation
+  const [newProdName, setNewProdName] = useState('');
+  const [newProdCategory, setNewProdCategory] =
     useState<ProductCategory>('snacks');
-  const [suggestPrice, setSuggestPrice] = useState('');
+  const [newProdPrice, setNewProdPrice] = useState('');
+  const [newProdQty, setNewProdQty] = useState('5');
+  const [newProdImageFile, setNewProdImageFile] = useState<File | null>(null);
+
   const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const [chimeActive, setChimeActive] = useState(false);
+  const [chimeEndsAtMs, setChimeEndsAtMs] = useState<number>(0);
+
   const [copiedAdminUpi, setCopiedAdminUpi] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [otpBusy, setOtpBusy] = useState(false);
   const [nowMs, setNowMs] = useState(0);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [message, setMessage] = useState<{
@@ -96,9 +117,45 @@ export function SellerApp() {
   } | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const lastActiveOrderIdRef = useRef<string | null>(null);
+  const chimeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const chimeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAlertedOrderIdRef = useRef<string | null>(null);
   const upiDirtyRef = useRef(false);
   const pinInputRef = useRef<HTMLInputElement | null>(null);
+
+  const stopAlertChime = useCallback(() => {
+    if (chimeIntervalRef.current) {
+      clearInterval(chimeIntervalRef.current);
+      chimeIntervalRef.current = null;
+    }
+    if (chimeTimeoutRef.current) {
+      clearTimeout(chimeTimeoutRef.current);
+      chimeTimeoutRef.current = null;
+    }
+    setChimeActive(false);
+    setChimeEndsAtMs(0);
+  }, []);
+
+  const startAlertChime = useCallback(() => {
+    stopAlertChime();
+    setChimeActive(true);
+    setChimeEndsAtMs(Date.now() + SELLER_ALERT_CHIME_DURATION_MS);
+    playNotificationChime(audioCtxRef.current);
+
+    chimeIntervalRef.current = setInterval(() => {
+      playNotificationChime(audioCtxRef.current);
+    }, 1200);
+
+    chimeTimeoutRef.current = setTimeout(() => {
+      stopAlertChime();
+    }, SELLER_ALERT_CHIME_DURATION_MS);
+  }, [stopAlertChime]);
+
+  useEffect(() => {
+    return () => {
+      stopAlertChime();
+    };
+  }, [stopAlertChime]);
 
   const rememberSellerOnDevice = useCallback(
     (roomNumber: string, sellerName: string) => {
@@ -150,41 +207,56 @@ export function SellerApp() {
     };
   }, [unlockAudio]);
 
-  const loadDashboard = useCallback(async (room?: string) => {
-    const url = room
-      ? `/api/seller?room_number=${encodeURIComponent(room)}`
-      : '/api/seller';
-    const res = await fetch(url, { cache: 'no-store' });
-    if (res.status === 401 || res.status === 403) {
-      window.localStorage.removeItem(SELLER_ROOM_STORAGE_KEY);
-      setLoggedInRoom(null);
-      setRealtimeToken(null);
-      setRealtimeConnected(false);
-      setDashboard(null);
-      return false;
-    }
-    if (!res.ok) return false;
-    const json: SellerDashboardPayload = await res.json();
-    if (typeof json.server_time === 'string') {
-      const parsed = Date.parse(json.server_time);
-      if (!Number.isNaN(parsed)) {
-        setServerOffsetMs(parsed - Date.now());
+  const loadDashboard = useCallback(
+    async (room?: string) => {
+      const url = room
+        ? `/api/seller?room_number=${encodeURIComponent(room)}`
+        : '/api/seller';
+      const res = await fetch(url, { cache: 'no-store' });
+      if (res.status === 401 || res.status === 403) {
+        window.localStorage.removeItem(SELLER_ROOM_STORAGE_KEY);
+        setLoggedInRoom(null);
+        setRealtimeToken(null);
+        setRealtimeConnected(false);
+        setDashboard(null);
+        stopAlertChime();
+        return false;
       }
-    }
-    const resolvedRoom = json.retailer.room_number;
-    window.localStorage.setItem(SELLER_ROOM_STORAGE_KEY, resolvedRoom);
-    rememberSellerOnDevice(resolvedRoom, json.retailer.seller_name);
-    setLoggedInRoom(resolvedRoom);
-    setDashboard(json);
-    setUpiDraft((prev) => (upiDirtyRef.current ? prev : json.retailer.upi_id));
+      if (!res.ok) return false;
+      const json: SellerDashboardPayload = await res.json();
+      if (typeof json.server_time === 'string') {
+        const parsed = Date.parse(json.server_time);
+        if (!Number.isNaN(parsed)) {
+          setServerOffsetMs(parsed - Date.now());
+        }
+      }
+      const resolvedRoom = json.retailer.room_number;
+      window.localStorage.setItem(SELLER_ROOM_STORAGE_KEY, resolvedRoom);
+      rememberSellerOnDevice(resolvedRoom, json.retailer.seller_name);
+      setLoggedInRoom(resolvedRoom);
+      setDashboard(json);
+      setUpiDraft((prev) => (upiDirtyRef.current ? prev : json.retailer.upi_id));
 
-    const newOrderId = json.active_order?.order.id ?? null;
-    if (newOrderId && newOrderId !== lastActiveOrderIdRef.current) {
-      playNotificationChime(audioCtxRef.current);
-    }
-    lastActiveOrderIdRef.current = newOrderId;
-    return true;
-  }, [rememberSellerOnDevice]);
+      const pendingOrder =
+        json.active_order?.order.status === 'pending_acceptance'
+          ? json.active_order.order
+          : null;
+
+      if (pendingOrder) {
+        if (pendingOrder.id !== lastAlertedOrderIdRef.current) {
+          lastAlertedOrderIdRef.current = pendingOrder.id;
+          startAlertChime();
+        }
+      } else {
+        if (lastAlertedOrderIdRef.current !== null) {
+          lastAlertedOrderIdRef.current = null;
+          stopAlertChime();
+        }
+      }
+      return true;
+    },
+    [rememberSellerOnDevice, startAlertChime, stopAlertChime]
+  );
 
   const fetchRealtimeToken = useCallback(async () => {
     if (!isBrowserRealtimeEnabled()) return;
@@ -223,7 +295,8 @@ export function SellerApp() {
         // Ignore malformed localStorage
       }
 
-      const saved = window.localStorage.getItem(SELLER_ROOM_STORAGE_KEY) ?? undefined;
+      const saved =
+        window.localStorage.getItem(SELLER_ROOM_STORAGE_KEY) ?? undefined;
       if (saved) {
         setLoggedInRoom(saved);
       }
@@ -330,10 +403,10 @@ export function SellerApp() {
     };
   }, [loggedInRoom, realtimeToken, loadDashboard, fetchRealtimeToken]);
 
-  // Fallback poll (10s when Realtime is connected, 5s otherwise)
+  // Fallback poll (fast 2.5s when waiting for pending order / 5s otherwise)
   useEffect(() => {
     if (!loggedInRoom) return;
-    const intervalMs = realtimeConnected ? 10_000 : 5_000;
+    const intervalMs = realtimeConnected ? 6_000 : 3_000;
     const poll = setInterval(() => {
       void loadDashboard(loggedInRoom);
     }, intervalMs);
@@ -391,10 +464,41 @@ export function SellerApp() {
       );
       upiDirtyRef.current = false;
       setStockDrafts({});
-      lastActiveOrderIdRef.current = null;
+      setPriceDrafts({});
+      lastAlertedOrderIdRef.current = null;
       await loadDashboard(room);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRequestRegOtp = async () => {
+    if (!regPhone.trim()) return;
+    setOtpBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch('/api/auth/otp/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          role: 'retailer',
+          phone_number: regPhone.trim(),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setMessage({ type: 'error', text: json.error ?? 'Failed to send OTP.' });
+        return;
+      }
+      setRegOtpChallengeId(json.challenge_id);
+      setRegOtpNormalizedPhone(json.phone_number);
+      setRegDevOtpHint(json.dev_otp ?? null);
+      setMessage({
+        type: 'info',
+        text: `OTP sent to ${json.phone_number}. Enter it below to verify your phone once.`,
+      });
+    } finally {
+      setOtpBusy(false);
     }
   };
 
@@ -412,6 +516,9 @@ export function SellerApp() {
           seller_name: regName.trim(),
           upi_id: regUpi.trim(),
           pin: regPin.trim(),
+          phone_number: regOtpNormalizedPhone || regPhone.trim(),
+          otp: regOtp.trim(),
+          otp_challenge_id: regOtpChallengeId,
           offers_delivery: regOffersDelivery,
         }),
       });
@@ -432,15 +539,20 @@ export function SellerApp() {
       );
       upiDirtyRef.current = false;
       setStockDrafts({});
+      setPriceDrafts({});
       setRegRoom('');
       setRegName('');
       setRegUpi('');
+      setRegPhone('');
+      setRegOtp('');
+      setRegOtpChallengeId(null);
+      setRegDevOtpHint(null);
       setRegPin('');
       setRegOffersDelivery(false);
-      lastActiveOrderIdRef.current = null;
+      lastAlertedOrderIdRef.current = null;
       setMessage({
         type: 'success',
-        text: `Room ${room} seller account created! Update your stock below to start receiving orders.`,
+        text: `Room ${room} verified and logged in permanently! Update your stock & prices below.`,
       });
       await loadDashboard(room);
     } finally {
@@ -453,6 +565,7 @@ export function SellerApp() {
     switchAccount?: boolean;
   }) => {
     const prevRoom = loggedInRoom;
+    stopAlertChime();
     setBusy(true);
     try {
       await fetch('/api/retailer/logout', {
@@ -472,7 +585,7 @@ export function SellerApp() {
     setPinInput('');
     setAuthTab('signin');
     upiDirtyRef.current = false;
-    lastActiveOrderIdRef.current = null;
+    lastAlertedOrderIdRef.current = null;
     if (options?.closeStore && prevRoom) {
       setMessage({
         type: 'info',
@@ -481,7 +594,7 @@ export function SellerApp() {
     } else if (options?.switchAccount && prevRoom) {
       setMessage({
         type: 'info',
-        text: `Signed out Room ${prevRoom} on this device (your room stays open on any other signed-in phone). Sign in as another seller below.`,
+        text: `Signed out Room ${prevRoom} on this device. Sign in as another seller below.`,
       });
     } else {
       setMessage(null);
@@ -522,26 +635,34 @@ export function SellerApp() {
     }
   };
 
-  const saveStock = async (productId: string, quantity: number) => {
+  const saveListing = async (
+    productId: string,
+    quantity: number,
+    priceInr?: number | null
+  ) => {
     if (!loggedInRoom) return;
     const clamped = Math.max(0, Math.floor(quantity));
     setBusy(true);
     setMessage(null);
     try {
+      const payload: Record<string, unknown> = {
+        room_number: loggedInRoom,
+        product_id: productId,
+        quantity: clamped,
+      };
+      if (priceInr !== undefined && priceInr !== null && priceInr > 0) {
+        payload.price_inr = Math.round(priceInr);
+      }
       const res = await fetch('/api/seller/stock', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          room_number: loggedInRoom,
-          product_id: productId,
-          quantity: clamped,
-        }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         const json = await res.json();
         setMessage({
           type: 'error',
-          text: json.error ?? 'Stock update failed.',
+          text: json.error ?? 'Listing update failed.',
         });
         return;
       }
@@ -549,6 +670,129 @@ export function SellerApp() {
         const next = { ...prev };
         delete next[productId];
         return next;
+      });
+      setPriceDrafts((prev) => {
+        const next = { ...prev };
+        delete next[productId];
+        return next;
+      });
+      await loadDashboard(loggedInRoom);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadListingImage = async (
+    productId: string,
+    file: File | null
+  ) => {
+    if (!loggedInRoom || !file) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const formData = new FormData();
+      formData.append('room_number', loggedInRoom);
+      formData.append('product_id', productId);
+      formData.append('file', file);
+      const res = await fetch('/api/seller/upload', {
+        method: 'POST',
+        body: formData,
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: 'error',
+          text: json.error ?? 'Image upload failed.',
+        });
+        return;
+      }
+      setMessage({
+        type: 'success',
+        text: 'Product image updated on storefront!',
+      });
+      await loadDashboard(loggedInRoom);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loggedInRoom) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch('/api/seller/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room_number: loggedInRoom,
+          name: newProdName.trim(),
+          category: newProdCategory,
+          price_inr: Number(newProdPrice),
+          quantity: Math.max(0, Math.floor(Number(newProdQty) || 0)),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: 'error',
+          text: json.error ?? 'Failed to add product.',
+        });
+        return;
+      }
+
+      if (newProdImageFile && json.product?.id) {
+        const formData = new FormData();
+        formData.append('room_number', loggedInRoom);
+        formData.append('product_id', json.product.id);
+        formData.append('file', newProdImageFile);
+        await fetch('/api/seller/upload', {
+          method: 'POST',
+          body: formData,
+        });
+      }
+
+      setNewProdName('');
+      setNewProdPrice('');
+      setNewProdQty('5');
+      setNewProdImageFile(null);
+      setMessage({
+        type: 'success',
+        text: `"${json.product.name}" is now live on the storefront at ₹${json.product.uniform_price_inr}!`,
+      });
+      await loadDashboard(loggedInRoom);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAcceptOrder = async () => {
+    if (!loggedInRoom || !dashboard?.active_order) return;
+    stopAlertChime();
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch(
+        `/api/seller/orders/${dashboard.active_order.order.id}/accept`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ room_number: loggedInRoom }),
+        }
+      );
+      const json = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: 'error',
+          text: json.error ?? 'Could not accept buy request.',
+        });
+        await loadDashboard(loggedInRoom);
+        return;
+      }
+      setMessage({
+        type: 'success',
+        text: 'Buy request accepted! Ask the buyer for their verification letter at handover.',
       });
       await loadDashboard(loggedInRoom);
     } finally {
@@ -561,6 +805,7 @@ export function SellerApp() {
     setBusy(true);
     setMessage(null);
     try {
+      const commissionAmt = dashboard.active_order.order.commission_inr;
       const res = await fetch(
         `/api/seller/orders/${dashboard.active_order.order.id}/verify`,
         {
@@ -581,7 +826,7 @@ export function SellerApp() {
       if (json.verified) {
         setMessage({
           type: 'success',
-          text: 'Handover verified! Order completed and ₹1 commission recorded.',
+          text: `Handover verified! Order completed and ₹${commissionAmt} commission recorded.`,
         });
       } else {
         setMessage({
@@ -599,6 +844,9 @@ export function SellerApp() {
 
   const handleRefuseOrder = async () => {
     if (!loggedInRoom || !dashboard?.active_order) return;
+    stopAlertChime();
+    const wasPending =
+      dashboard.active_order.order.status === 'pending_acceptance';
     setBusy(true);
     setMessage(null);
     try {
@@ -612,14 +860,16 @@ export function SellerApp() {
       );
       const json = await res.json();
       if (!res.ok) {
-        setMessage({ type: 'error', text: json.error ?? 'Refusal failed.' });
+        setMessage({ type: 'error', text: json.error ?? 'Action failed.' });
         return;
       }
       setMessage({
         type: 'info',
-        text: json.rerouted_order
-          ? `Order refused; ordered item stock zeroed and rerouted to Room ${json.rerouted_order.order.retailer_room}.`
-          : 'Order refused; ordered item stock zeroed.',
+        text: wasPending
+          ? 'Buy request declined and stock restored.'
+          : json.rerouted_order
+            ? `Order refused; ordered item stock zeroed and rerouted to Room ${json.rerouted_order.order.retailer_room}.`
+            : 'Order refused; ordered item stock zeroed.',
       });
       setStockDrafts({});
       await loadDashboard(loggedInRoom);
@@ -656,73 +906,49 @@ export function SellerApp() {
     }
   };
 
-  const handleSuggestItem = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!loggedInRoom) return;
-    setBusy(true);
-    setMessage(null);
-    try {
-      const res = await fetch('/api/seller/suggest', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          room_number: loggedInRoom,
-          name: suggestName.trim(),
-          category: suggestCategory,
-          uniform_price_inr: Number(suggestPrice),
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setMessage({
-          type: 'error',
-          text: json.error ?? 'Failed to suggest item.',
-        });
-        return;
-      }
-      setSuggestName('');
-      setSuggestPrice('');
-      setMessage({
-        type: 'success',
-        text: `"${json.product.name}" submitted for admin audit (inactive until approved).`,
-      });
-      await loadDashboard(loggedInRoom);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const copyAdminUpi = async (upi: string) => {
     try {
       await navigator.clipboard.writeText(upi);
       setCopiedAdminUpi(true);
       setTimeout(() => setCopiedAdminUpi(false), 1800);
     } catch {
-      // Clipboard unavailable
+      // Clipboard API unavailable
     }
   };
 
   const retailer = dashboard?.retailer;
-  const duesPct = retailer
-    ? Math.min(
-        100,
-        Math.round(
-          (retailer.unpaid_dues_inr / RETAILER_FREEZE_DUES_THRESHOLD_INR) * 100
-        )
-      )
-    : 0;
   const pendingRewards =
     dashboard?.reward_claims.filter((c) => c.status === 'pending') ?? [];
 
   const effectiveNowMs = nowMs > 0 ? nowMs + serverOffsetMs : 0;
-  const activeOrderExpiresInSec =
-    dashboard?.active_order && effectiveNowMs > 0
+  const cycleEndsAtMs = retailer?.weekly_cycle_ends_at
+    ? new Date(retailer.weekly_cycle_ends_at).getTime()
+    : retailer?.billing_cycle_started_at
+      ? new Date(retailer.billing_cycle_started_at).getTime() +
+        WEEKLY_KHATA_CYCLE_DAYS * 24 * 60 * 60 * 1000
+      : 0;
+  const cycleDaysRemaining =
+    cycleEndsAtMs > 0 && effectiveNowMs > 0
       ? Math.max(
           0,
-          (new Date(dashboard.active_order.order.expires_at).getTime() -
-            effectiveNowMs) /
+          Math.ceil((cycleEndsAtMs - effectiveNowMs) / (24 * 60 * 60 * 1000))
+        )
+      : WEEKLY_KHATA_CYCLE_DAYS;
+
+  const activeOrder = dashboard?.active_order ?? null;
+  const isPendingAcceptance =
+    activeOrder?.order.status === 'pending_acceptance';
+  const activeOrderExpiresInSec =
+    activeOrder && effectiveNowMs > 0
+      ? Math.max(
+          0,
+          (new Date(activeOrder.order.expires_at).getTime() - effectiveNowMs) /
             1000
         )
+      : 0;
+  const chimeSecondsLeft =
+    chimeActive && chimeEndsAtMs > 0 && nowMs > 0
+      ? Math.max(0, Math.ceil((chimeEndsAtMs - nowMs) / 1000))
       : 0;
 
   return (
@@ -801,8 +1027,8 @@ export function SellerApp() {
               <>
                 <h1 className="mt-4 text-xl font-black">Retailer Room Sign In</h1>
                 <p className="mt-1 text-xs text-[var(--hd-text-secondary)]">
-                  Sign in with your hostel room number and 4-digit PIN to manage
-                  your shop across any device.
+                  Sign in with your room number (or phone) and 4-digit PIN. Once
+                  signed in, you stay logged in permanently.
                 </p>
 
                 {recentSellers.length > 0 && (
@@ -838,13 +1064,12 @@ export function SellerApp() {
                   </div>
                 )}
 
-                {/* Quick demo selector for testing */}
                 <div className="mt-3 flex flex-wrap gap-1.5">
                   {[
                     { room: '101', pin: '1111', label: '101 (Aarav)' },
                     { room: '204', pin: '2222', label: '204 (Kabir)' },
                     { room: '308', pin: '3333', label: '308 (Meera)' },
-                    { room: '412', pin: '4444', label: '412 (Frozen)' },
+                    { room: '412', pin: '4444', label: '412 (Weekly Frozen)' },
                   ].map((demo) => (
                     <button
                       key={demo.room}
@@ -866,7 +1091,7 @@ export function SellerApp() {
                       htmlFor="retailer-room"
                       className="block text-xs font-bold text-[var(--hd-text-secondary)]"
                     >
-                      Room Number
+                      Room Number or Phone
                     </label>
                     <input
                       id="retailer-room"
@@ -908,7 +1133,7 @@ export function SellerApp() {
                     disabled={busy || !roomInput.trim() || pinInput.length !== 4}
                     className="w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                   >
-                    {busy ? 'Signing in...' : 'Sign In to Room Store'}
+                    {busy ? 'Signing in...' : 'Sign In & Stay Logged In'}
                   </button>
                 </form>
               </>
@@ -918,12 +1143,74 @@ export function SellerApp() {
                   Create Seller Account
                 </h1>
                 <p className="mt-1 text-xs text-[var(--hd-text-secondary)]">
-                  Register a new hostel room store. All 15 catalog items start at
-                  stock 0 and you can sign in from any device using your Room +
-                  PIN.
+                  Verify your phone number once via OTP during registration. You
+                  will stay logged in permanently afterward.
                 </p>
 
                 <form onSubmit={handleRegister} className="mt-4 space-y-3">
+                  <div>
+                    <label
+                      htmlFor="reg-phone"
+                      className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                    >
+                      Phone Number (One-Time OTP Verification)
+                    </label>
+                    <div className="mt-1 flex gap-2">
+                      <input
+                        id="reg-phone"
+                        type="tel"
+                        required
+                        placeholder="e.g. 9876543210"
+                        value={regPhone}
+                        onChange={(e) => setRegPhone(e.target.value)}
+                        className="flex-1 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      />
+                      <button
+                        type="button"
+                        disabled={otpBusy || !regPhone.trim()}
+                        onClick={handleRequestRegOtp}
+                        className="shrink-0 rounded-xl border border-[#0C831F] bg-[#0C831F]/10 px-3 py-2 text-xs font-extrabold text-[#0C831F] disabled:opacity-50 dark:border-[#06B6D4] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]"
+                      >
+                        {otpBusy
+                          ? 'Sending...'
+                          : regOtpChallengeId
+                            ? 'Resend OTP'
+                            : 'Send OTP'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {regDevOtpHint && (
+                    <div className="rounded-xl border border-amber-400/60 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+                      Demo OTP Code:{' '}
+                      <code className="font-mono text-sm">{regDevOtpHint}</code>
+                    </div>
+                  )}
+
+                  {regOtpChallengeId && (
+                    <div>
+                      <label
+                        htmlFor="reg-otp"
+                        className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                      >
+                        6-Digit OTP
+                      </label>
+                      <input
+                        id="reg-otp"
+                        type="text"
+                        required
+                        inputMode="numeric"
+                        maxLength={6}
+                        placeholder="Enter 6-digit OTP"
+                        value={regOtp}
+                        onChange={(e) =>
+                          setRegOtp(e.target.value.replace(/\D/g, '').slice(0, 6))
+                        }
+                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 font-mono text-sm font-black tracking-widest outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      />
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
                       <label
@@ -1021,19 +1308,49 @@ export function SellerApp() {
                       !regRoom.trim() ||
                       !regName.trim() ||
                       !regUpi.trim() ||
-                      regPin.length !== 4
+                      regPin.length !== 4 ||
+                      !regOtpChallengeId ||
+                      regOtp.length !== 6
                     }
                     className="w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                   >
-                    {busy ? 'Creating Account...' : 'Create Seller Account'}
+                    {busy ? 'Creating Account...' : 'Verify OTP & Create Store'}
                   </button>
                 </form>
               </>
             )}
           </section>
+        ) : retailer?.is_blocked ? (
+          <section
+            role="alert"
+            className="rounded-2xl border-2 border-red-600 bg-[var(--hd-danger-soft)] p-5 shadow-sm"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <span className="inline-flex items-center rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-white">
+                  Account Blocked by Admin
+                </span>
+                <h1 className="mt-2 text-lg font-black text-red-700 dark:text-red-300">
+                  STORE BLOCKED — Room {retailer.room_number} ({retailer.seller_name})
+                </h1>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleLogout()}
+                className="rounded-lg border border-red-400/50 bg-[var(--hd-surface)] px-3 py-1.5 text-[11px] font-bold text-red-700 dark:text-red-300"
+              >
+                Log Out
+              </button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-red-800/90 dark:text-red-200/90">
+              {retailer.blocked_reason ||
+                'Your retailer account has been blocked by Admin. Contact HostelDrop Admin to review.'}
+            </p>
+          </section>
         ) : retailer?.is_frozen ? (
           <>
-            {/* Frozen Lock Screen (Unpaid Dues >= ₹20) */}
+            {/* Weekly Khata Freeze Lock Screen */}
             <section
               role="alert"
               className="rounded-2xl border-2 border-red-500 bg-[var(--hd-danger-soft)] p-5 shadow-sm"
@@ -1041,7 +1358,7 @@ export function SellerApp() {
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
                   <span className="inline-flex items-center rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-white">
-                    Account Locked
+                    Weekly Khata Freeze
                   </span>
                   <h1 className="mt-2 text-lg font-black text-red-700 dark:text-red-300">
                     STORE FROZEN — Room {retailer.room_number} ({retailer.seller_name})
@@ -1067,12 +1384,11 @@ export function SellerApp() {
                 </div>
               </div>
               <p className="mt-2 text-xs leading-relaxed text-red-800/90 dark:text-red-200/90">
-                Your store is locked and excluded from all incoming orders because
-                unpaid commission dues reached{' '}
-                <strong>₹{retailer.unpaid_dues_inr}</strong> (limit: ₹
-                {RETAILER_FREEZE_DUES_THRESHOLD_INR}). Settle your dues to Admin
-                UPI and wait for Admin to mark dues settled in{' '}
-                <code>/admin</code> to unlock your store.
+                Your 7-day weekly khata cycle ended with{' '}
+                <strong>₹{retailer.unpaid_dues_inr}</strong> in accumulated
+                commission (₹1 per item sold). Pay your dues to Admin UPI and wait
+                for Admin to settle your khata in <code>/admin</code> to unlock
+                your store.
               </p>
 
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-400/40 bg-[var(--hd-surface)] px-3.5 py-2.5 text-xs">
@@ -1096,14 +1412,13 @@ export function SellerApp() {
               </div>
 
               <div className="mt-3 flex items-center justify-between text-xs font-bold">
-                <span>Unpaid Dues: ₹{retailer.unpaid_dues_inr}</span>
+                <span>Weekly Unpaid Dues: ₹{retailer.unpaid_dues_inr}</span>
                 <span className="text-[#0C831F] dark:text-[#06B6D4]">
                   Credit Balance: ₹{retailer.credit_balance_inr}
                 </span>
               </div>
             </section>
 
-            {/* Allow resolving any in-flight order or pending reward while frozen */}
             {pendingRewards.length > 0 && (
               <section className="rounded-2xl border-2 border-[#F8CB46] bg-[#F8CB46]/15 p-4 dark:border-[#F59E0B] dark:bg-[#F59E0B]/10">
                 <h2 className="text-xs font-black uppercase tracking-wider">
@@ -1148,7 +1463,7 @@ export function SellerApp() {
                     Temporary Admin Closure Active
                   </p>
                   <p className="mt-0.5 text-[var(--hd-text-secondary)]">
-                    Your room is paused from routing until{' '}
+                    Your room is paused from storefront orders until{' '}
                     <strong>{formatISTDateTime(retailer.closed_until)}</strong>.
                   </p>
                 </section>
@@ -1167,7 +1482,7 @@ export function SellerApp() {
                       {retailer.is_open
                         ? 'Auto-heartbeat every 60s'
                         : 'Heartbeat paused while closed'}{' '}
-                      • {realtimeConnected ? 'Realtime live' : '5s sync'}
+                      • {realtimeConnected ? 'Realtime live' : 'Syncing'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1255,7 +1570,7 @@ export function SellerApp() {
                       htmlFor="seller-upi-input"
                       className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
                     >
-                      Your Seller UPI ID (shown to assigned buyers)
+                      Your Seller UPI ID (shown to buyers after you accept)
                     </label>
                     <input
                       id="seller-upi-input"
@@ -1284,23 +1599,23 @@ export function SellerApp() {
               </section>
             )}
 
-            {/* Khata & Credit Meter */}
+            {/* Weekly Khata & Credit Card */}
             {retailer && (
               <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--hd-text-secondary)]">
-                    Khata &amp; Credit Meter
+                    Weekly Khata (7-Day Cycle)
                   </h2>
                   <span className="text-xs font-bold text-[var(--hd-text-secondary)]">
                     Completed: {retailer.completed_orders_count}
                   </span>
                 </div>
 
-                <div className="mt-2.5 flex items-baseline justify-between">
+                <div className="mt-2.5 flex flex-wrap items-baseline justify-between gap-2">
                   <p className="text-sm font-black">
-                    Unpaid Dues: ₹{retailer.unpaid_dues_inr}{' '}
+                    Weekly Commission Dues: ₹{retailer.unpaid_dues_inr}{' '}
                     <span className="text-xs font-semibold text-[var(--hd-text-secondary)]">
-                      / ₹{RETAILER_FREEZE_DUES_THRESHOLD_INR} limit
+                      (₹1/item unit)
                     </span>
                   </p>
                   <p className="text-sm font-black text-[#0C831F] dark:text-[#06B6D4]">
@@ -1308,18 +1623,16 @@ export function SellerApp() {
                   </p>
                 </div>
 
-                <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-[var(--hd-surface-muted)]">
-                  <div
-                    className={`h-full rounded-full transition-all ${
-                      retailer.unpaid_dues_inr >= 20
-                        ? 'bg-red-600'
-                        : retailer.unpaid_dues_inr >= 15
-                          ? 'bg-amber-500'
-                          : 'bg-[#0C831F] dark:bg-[#06B6D4]'
-                    }`}
-                    style={{ width: `${duesPct}%` }}
-                  />
-                </div>
+                <p className="mt-1.5 text-[11px] text-[var(--hd-text-secondary)]">
+                  Current 7-day cycle ends{' '}
+                  <strong>
+                    {cycleEndsAtMs > 0
+                      ? formatISTDateTime(new Date(cycleEndsAtMs).toISOString())
+                      : 'in 7 days'}
+                  </strong>{' '}
+                  ({cycleDaysRemaining}d left). Account freezes automatically at
+                  cycle end until dues are settled with Admin.
+                </p>
 
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--hd-surface-muted)] px-3 py-2 text-xs">
                   <span>
@@ -1357,35 +1670,45 @@ export function SellerApp() {
               </section>
             )}
 
-            {/* Active Order Card */}
-            {dashboard?.active_order ? (
-              <section className="rounded-2xl border-2 border-[#0C831F] bg-[var(--hd-surface)] p-4 shadow-sm dark:border-[#06B6D4]">
-                <div className="flex items-start justify-between gap-2">
+            {/* Incoming Buy Request Notification (10s Chime + Accept/Decline) */}
+            {activeOrder && isPendingAcceptance ? (
+              <section
+                role="alert"
+                onClick={() => {
+                  if (chimeActive) stopAlertChime();
+                }}
+                className="cursor-pointer rounded-2xl border-2 border-amber-500 bg-[var(--hd-amber-soft)] p-4 shadow-md"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0C831F] px-2.5 py-0.5 text-[10px] font-extrabold uppercase text-white dark:bg-[#06B6D4] dark:text-[#0B1120]">
-                      New Active Order
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-600 px-2.5 py-0.5 text-[10px] font-black uppercase text-white">
+                        Incoming Buy Request
+                      </span>
+                      {chimeActive && (
+                        <span className="animate-pulse rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-black text-white">
+                          🔔 Alert Ringing ({chimeSecondsLeft}s — click to stop)
+                        </span>
+                      )}
+                    </div>
                     <p className="mt-1.5 text-xs font-bold uppercase text-[var(--hd-text-secondary)]">
-                      {dashboard.active_order.order.delivery_type === 'delivery'
-                        ? `Deliver to Room ${dashboard.active_order.order.consumer_room}`
+                      {activeOrder.order.delivery_type === 'delivery'
+                        ? `Deliver to Room ${activeOrder.order.consumer_room}`
                         : 'Buyer Self-Pickup at Your Room'}
                     </p>
                   </div>
                   <div className="text-right">
                     <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
-                      Expires in{' '}
-                      <span className="font-mono">
-                        {formatCountdown(activeOrderExpiresInSec)}
-                      </span>
+                      Commission: ₹{activeOrder.order.commission_inr}
                     </p>
                     <p className="text-xl font-black">
-                      Collect ₹{dashboard.active_order.order.total_payable_inr}
+                      Collect ₹{activeOrder.order.total_payable_inr}
                     </p>
                   </div>
                 </div>
 
-                <ul className="mt-3 divide-y divide-[var(--hd-border)] border-y border-[var(--hd-border)] text-sm">
-                  {dashboard.active_order.items.map((item) => (
+                <ul className="mt-3 divide-y divide-[var(--hd-border)] border-y border-[var(--hd-border)] bg-[var(--hd-surface)]/80 px-3 text-sm rounded-xl">
+                  {activeOrder.items.map((item) => (
                     <li
                       key={item.id}
                       className="flex items-center justify-between py-2"
@@ -1398,7 +1721,70 @@ export function SellerApp() {
                   ))}
                 </ul>
 
-                {dashboard.active_order.keypad_locked && (
+                <div
+                  className="mt-3 grid grid-cols-2 gap-2.5"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleAcceptOrder}
+                    className="rounded-xl bg-[#0C831F] px-4 py-3 text-xs font-extrabold text-white shadow-sm transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                  >
+                    Accept Request &amp; Confirm
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleRefuseOrder}
+                    className="rounded-xl border border-red-400/70 bg-[var(--hd-surface)] px-4 py-3 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:text-red-300"
+                  >
+                    Decline Request
+                  </button>
+                </div>
+              </section>
+            ) : activeOrder ? (
+              /* Accepted Active Order Card with Handover Keypad */
+              <section className="rounded-2xl border-2 border-[#0C831F] bg-[var(--hd-surface)] p-4 shadow-sm dark:border-[#06B6D4]">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0C831F] px-2.5 py-0.5 text-[10px] font-extrabold uppercase text-white dark:bg-[#06B6D4] dark:text-[#0B1120]">
+                      Confirmed Active Order
+                    </span>
+                    <p className="mt-1.5 text-xs font-bold uppercase text-[var(--hd-text-secondary)]">
+                      {activeOrder.order.delivery_type === 'delivery'
+                        ? `Deliver to Room ${activeOrder.order.consumer_room}`
+                        : 'Buyer Self-Pickup at Your Room'}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
+                      Expires in{' '}
+                      <span className="font-mono">
+                        {formatCountdown(activeOrderExpiresInSec)}
+                      </span>
+                    </p>
+                    <p className="text-xl font-black">
+                      Collect ₹{activeOrder.order.total_payable_inr}
+                    </p>
+                  </div>
+                </div>
+
+                <ul className="mt-3 divide-y divide-[var(--hd-border)] border-y border-[var(--hd-border)] text-sm">
+                  {activeOrder.items.map((item) => (
+                    <li
+                      key={item.id}
+                      className="flex items-center justify-between py-2"
+                    >
+                      <span className="font-semibold">
+                        {item.product_name} × {item.quantity}
+                      </span>
+                      <span className="font-bold">₹{item.line_total_inr}</span>
+                    </li>
+                  ))}
+                </ul>
+
+                {activeOrder.keypad_locked && (
                   <div
                     role="alert"
                     className="mt-3 rounded-xl border-2 border-red-500 bg-[var(--hd-danger-soft)] p-3 text-xs font-bold text-red-800 dark:text-red-200"
@@ -1410,7 +1796,7 @@ export function SellerApp() {
 
                 <p className="mt-3 text-xs font-bold text-[var(--hd-text-secondary)]">
                   Ask buyer for verification letter (wrong taps:{' '}
-                  {dashboard.active_order.order.wrong_attempts}/2):
+                  {activeOrder.order.wrong_attempts}/2):
                 </p>
 
                 <div className="mt-2 grid grid-cols-4 gap-2.5">
@@ -1418,7 +1804,7 @@ export function SellerApp() {
                     <button
                       key={letter}
                       type="button"
-                      disabled={busy || dashboard.active_order!.keypad_locked}
+                      disabled={busy || activeOrder.keypad_locked}
                       onClick={() => handleVerifyLetter(letter)}
                       className="h-14 rounded-2xl border-2 border-[var(--hd-border)] bg-[var(--hd-surface-muted)] text-2xl font-black transition hover:border-[#0C831F] hover:bg-[#0C831F] hover:text-white active:scale-95 disabled:opacity-40 dark:hover:border-[#06B6D4] dark:hover:bg-[#06B6D4] dark:hover:text-[#0B1120]"
                     >
@@ -1455,7 +1841,7 @@ export function SellerApp() {
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-3 text-xs"
                     >
                       <div>
-                        <p className="font-black text-sm">
+                        <p className="text-sm font-black">
                           Gift: {claim.gift_type}
                         </p>
                         <p className="text-[11px] text-[var(--hd-text-secondary)]">
@@ -1476,52 +1862,107 @@ export function SellerApp() {
               </section>
             )}
 
-            {/* Inventory Manager */}
+            {/* Self-Serve Inventory, Pricing & Image Manager */}
             {dashboard && (
               <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-black">
-                    Inventory Manager ({dashboard.products.length} items)
+                    My Catalog, Prices &amp; Stock ({dashboard.products.length}{' '}
+                    items)
                   </h2>
                   <span className="text-[11px] text-[var(--hd-text-secondary)]">
-                    All start at 0
+                    Self-serve pricing &amp; images
                   </span>
                 </div>
 
                 <div className="mt-3 divide-y divide-[var(--hd-border)]">
                   {dashboard.products.map((p) => {
-                    const draft = stockDrafts[p.id] ?? p.quantity;
-                    const dirty = draft !== p.quantity;
+                    const qtyDraft = stockDrafts[p.id] ?? p.quantity;
+                    const priceDraftStr =
+                      priceDrafts[p.id] ?? String(p.effective_price_inr);
+                    const parsedPrice = Number(priceDraftStr);
+                    const validPrice =
+                      Number.isFinite(parsedPrice) && parsedPrice > 0
+                        ? Math.round(parsedPrice)
+                        : p.effective_price_inr;
+                    const dirty =
+                      qtyDraft !== p.quantity ||
+                      validPrice !== p.effective_price_inr;
+
                     return (
                       <div
                         key={p.id}
-                        className="flex items-center justify-between gap-2.5 py-2.5 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2.5 py-3 text-xs"
                       >
-                        <ProductTile
-                          name={p.name}
-                          category={p.category}
-                          iconKey={p.icon_key}
-                          imageUrl={p.image_url}
-                          size="sm"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate font-bold">{p.name}</p>
-                          <p className="text-[11px] text-[var(--hd-text-secondary)]">
-                            ₹{p.uniform_price_inr} • Live stock:{' '}
-                            <strong>{p.quantity}</strong>
-                            {!p.is_active && (
-                              <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
-                                Pending Admin Audit
-                              </span>
-                            )}
-                          </p>
+                        <div className="flex min-w-[180px] flex-1 items-center gap-2.5">
+                          <ProductTile
+                            name={p.name}
+                            category={p.category}
+                            iconKey={p.icon_key}
+                            imageUrl={p.effective_image_url}
+                            size="sm"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate font-bold">{p.name}</p>
+                            <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                              ₹{p.effective_price_inr} • Live stock:{' '}
+                              <strong>{p.quantity}</strong>
+                              {!p.is_active && (
+                                <span className="ml-1.5 rounded bg-red-100 px-1.5 py-0.5 text-[10px] font-bold text-red-800 dark:bg-red-500/20 dark:text-red-300">
+                                  Hidden by Admin
+                                </span>
+                              )}
+                            </p>
+                          </div>
                         </div>
 
-                        <div className="flex items-center gap-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {/* Upload/Change Item Image */}
+                          <label className="cursor-pointer rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-2 py-1.5 text-[11px] font-bold hover:opacity-80">
+                            Photo
+                            <input
+                              type="file"
+                              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                              className="sr-only"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0] ?? null;
+                                void handleUploadListingImage(p.id, file);
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+
+                          {/* Own Price Input */}
+                          <div className="flex items-center gap-0.5">
+                            <span className="text-[11px] text-[var(--hd-text-secondary)]">
+                              ₹
+                            </span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={priceDraftStr}
+                              onChange={(e) =>
+                                setPriceDrafts((prev) => ({
+                                  ...prev,
+                                  [p.id]: e.target.value,
+                                }))
+                              }
+                              aria-label={`${p.name} price`}
+                              className="h-8 w-14 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-bg)] text-center font-bold"
+                            />
+                          </div>
+
+                          {/* Stock Quantity Stepper */}
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => saveStock(p.id, Math.max(0, p.quantity - 1))}
+                            onClick={() =>
+                              saveListing(
+                                p.id,
+                                Math.max(0, p.quantity - 1),
+                                validPrice
+                              )
+                            }
                             aria-label={`Decrease ${p.name} stock`}
                             className="h-8 w-8 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] font-black"
                           >
@@ -1530,7 +1971,7 @@ export function SellerApp() {
                           <input
                             type="number"
                             min={0}
-                            value={draft}
+                            value={qtyDraft}
                             onChange={(e) =>
                               setStockDrafts((prev) => ({
                                 ...prev,
@@ -1546,7 +1987,9 @@ export function SellerApp() {
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => saveStock(p.id, p.quantity + 1)}
+                            onClick={() =>
+                              saveListing(p.id, p.quantity + 1, validPrice)
+                            }
                             aria-label={`Increase ${p.name} stock`}
                             className="h-8 w-8 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] font-black"
                           >
@@ -1556,7 +1999,9 @@ export function SellerApp() {
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => saveStock(p.id, draft)}
+                              onClick={() =>
+                                saveListing(p.id, qtyDraft, validPrice)
+                              }
                               className="h-8 rounded-lg bg-[#0C831F] px-2.5 font-extrabold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
                             >
                               Save
@@ -1570,31 +2015,31 @@ export function SellerApp() {
               </section>
             )}
 
-            {/* Suggest New Item Form */}
+            {/* Self-Serve Add New Product (Live Immediately) */}
             <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
-              <h2 className="text-sm font-black">Suggest New Item</h2>
+              <h2 className="text-sm font-black">
+                Add New Product (Instant Live Listing)
+              </h2>
               <p className="mt-0.5 text-xs text-[var(--hd-text-secondary)]">
-                New suggestions are saved with{' '}
-                <code>needs_admin_audit = true</code> and stay hidden (
-                <code>is_active = false</code>) until Admin sets the uniform
-                price and approves them.
+                Add your own products, set your price and stock, and upload an
+                optional photo. Items go live immediately without admin approval.
               </p>
               <form
-                onSubmit={handleSuggestItem}
-                className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-4"
+                onSubmit={handleCreateProduct}
+                className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-6"
               >
                 <input
                   type="text"
                   required
                   placeholder="Item name (e.g. Cup Noodles)"
-                  value={suggestName}
-                  onChange={(e) => setSuggestName(e.target.value)}
+                  value={newProdName}
+                  onChange={(e) => setNewProdName(e.target.value)}
                   className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-semibold sm:col-span-2"
                 />
                 <select
-                  value={suggestCategory}
+                  value={newProdCategory}
                   onChange={(e) =>
-                    setSuggestCategory(e.target.value as ProductCategory)
+                    setNewProdCategory(e.target.value as ProductCategory)
                   }
                   className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-semibold"
                 >
@@ -1608,16 +2053,36 @@ export function SellerApp() {
                   required
                   min={1}
                   placeholder="Price (₹)"
-                  value={suggestPrice}
-                  onChange={(e) => setSuggestPrice(e.target.value)}
+                  value={newProdPrice}
+                  onChange={(e) => setNewProdPrice(e.target.value)}
                   className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-semibold"
                 />
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  placeholder="Stock"
+                  value={newProdQty}
+                  onChange={(e) => setNewProdQty(e.target.value)}
+                  className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-semibold"
+                />
+                <label className="flex cursor-pointer items-center justify-center rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-2.5 py-2 text-xs font-bold">
+                  {newProdImageFile ? 'Photo Ready' : 'Upload Photo'}
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                    className="sr-only"
+                    onChange={(e) =>
+                      setNewProdImageFile(e.target.files?.[0] ?? null)
+                    }
+                  />
+                </label>
                 <button
                   type="submit"
-                  disabled={busy || !suggestName.trim() || !suggestPrice}
-                  className="rounded-xl bg-[#0C831F] px-4 py-2 text-xs font-extrabold text-white disabled:opacity-50 sm:col-span-4 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                  disabled={busy || !newProdName.trim() || !newProdPrice}
+                  className="rounded-xl bg-[#0C831F] px-4 py-2 text-xs font-extrabold text-white disabled:opacity-50 sm:col-span-6 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                 >
-                  Submit Item Suggestion for Admin Audit
+                  Add Product to Storefront
                 </button>
               </form>
             </section>

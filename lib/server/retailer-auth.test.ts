@@ -4,11 +4,17 @@ import { NextRequest } from 'next/server';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createSeededRepository, hashPin, HostelDropEngine, verifyPin } from '@/lib/engine';
 import {
+  BUYER_COOKIE_NAME,
+  PERMANENT_SESSION_TTL_SECONDS,
   RETAILER_COOKIE_NAME,
   resetInMemoryLoginRateLimits,
   signRetailerToken,
+  verifyBuyerToken,
   verifyRetailerToken,
 } from './retailer-auth';
+import { POST as otpRequestPost } from '@/app/api/auth/otp/request/route';
+import { POST as buyerVerifyOtpPost } from '@/app/api/buyer/auth/verify-otp/route';
+import { GET as buyerGet } from '@/app/api/buyer/route';
 import { POST as retailerLoginPost } from '@/app/api/retailer/login/route';
 import { POST as retailerLogoutPost } from '@/app/api/retailer/logout/route';
 import { POST as retailerRegisterPost } from '@/app/api/retailer/register/route';
@@ -195,7 +201,18 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(validJson.retailer.room_number).toBe('101');
   });
 
-  it('registers a new retailer via /api/retailer/register with zero-stock active products and atomic SQL RPC', async () => {
+  it('registers a new retailer via /api/retailer/register with one-time phone OTP and permanent session cookie', async () => {
+    const otpReq = makeJsonRequest(
+      'http://localhost:3000/api/auth/otp/request',
+      'POST',
+      { role: 'retailer', phone_number: '9876543210' }
+    );
+    const otpRes = await otpRequestPost(otpReq);
+    expect(otpRes.status).toBe(200);
+    const otpJson = await otpRes.json();
+    expect(typeof otpJson.challenge_id).toBe('string');
+    expect(otpJson.dev_otp).toMatch(/^\d{6}$/);
+
     const regReq = makeJsonRequest(
       'http://localhost:3000/api/retailer/register',
       'POST',
@@ -204,6 +221,9 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         seller_name: 'Vikram',
         upi_id: 'vikram605@upi',
         pin: '7890',
+        phone_number: '9876543210',
+        otp: otpJson.dev_otp,
+        otp_challenge_id: otpJson.challenge_id,
         offers_delivery: true,
       }
     );
@@ -213,12 +233,14 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const regJson = await regRes.json();
     expect(regJson.retailer.room_number).toBe('605');
     expect(regJson.retailer.seller_name).toBe('Vikram');
+    expect(regJson.retailer.phone_number).toBe('+919876543210');
     expect(regJson.retailer.offers_delivery).toBe(true);
     expect(regJson.retailer.pin_hash).toBeUndefined();
     expect(typeof regJson.realtime_token).toBe('string');
 
     const cookie = regRes.cookies.get(RETAILER_COOKIE_NAME);
     expect(cookie?.httpOnly).toBe(true);
+    expect(cookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
     expect(await verifyRetailerToken(cookie?.value)).toEqual({
       room_number: '605',
     });
@@ -236,13 +258,24 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       dashJson.products.every((p: { quantity: number }) => p.quantity === 0)
     ).toBe(true);
 
-    // Duplicate room registration is rejected
+    // Duplicate room registration is rejected (with a fresh OTP)
+    const otpRes2 = await (
+      await otpRequestPost(
+        makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
+          role: 'retailer',
+          phone_number: '9876543211',
+        })
+      )
+    ).json();
     const dupRes = await retailerRegisterPost(
       makeJsonRequest('http://localhost:3000/api/retailer/register', 'POST', {
         room_number: '605',
         seller_name: 'Dup',
         upi_id: 'dup@upi',
         pin: '1234',
+        phone_number: '9876543211',
+        otp: otpRes2.dev_otp,
+        otp_challenge_id: otpRes2.challenge_id,
       })
     );
     expect(dupRes.status).toBe(400);
@@ -251,7 +284,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const rpcSql = readFileSync(
       resolve(
         process.cwd(),
-        'supabase/migrations/0003_register_retailer_rpc.sql'
+        'supabase/migrations/0004_hosteldrop_v2_updates.sql'
       ),
       'utf8'
     );
@@ -259,6 +292,65 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(rpcSql).toContain('SECURITY DEFINER');
     expect(rpcSql).toContain('INSERT INTO public.retailer_credentials');
     expect(rpcSql).toContain('WHERE p.is_active = true');
+  });
+
+  it('verifies buyer phone once via OTP and persists permanent buyer session cookie', async () => {
+    const otpReq = makeJsonRequest(
+      'http://localhost:3000/api/auth/otp/request',
+      'POST',
+      { role: 'buyer', phone_number: '9123456789' }
+    );
+    const otpRes = await otpRequestPost(otpReq);
+    expect(otpRes.status).toBe(200);
+    const otpJson = await otpRes.json();
+
+    // Wrong OTP fails
+    const badVerify = await buyerVerifyOtpPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/buyer/auth/verify-otp',
+        'POST',
+        {
+          challenge_id: otpJson.challenge_id,
+          phone_number: '9123456789',
+          otp: '000000',
+        }
+      )
+    );
+    expect(badVerify.status).toBe(401);
+
+    // Correct OTP succeeds and sets permanent buyer cookie
+    const okVerify = await buyerVerifyOtpPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/buyer/auth/verify-otp',
+        'POST',
+        {
+          challenge_id: otpJson.challenge_id,
+          phone_number: '9123456789',
+          otp: otpJson.dev_otp,
+        }
+      )
+    );
+    expect(okVerify.status).toBe(200);
+    const okJson = await okVerify.json();
+    expect(okJson.authenticated).toBe(true);
+    expect(okJson.consumer.phone_number).toBe('+919123456789');
+
+    const buyerCookie = okVerify.cookies.get(BUYER_COOKIE_NAME);
+    expect(buyerCookie?.httpOnly).toBe(true);
+    expect(buyerCookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
+    const verifiedToken = await verifyBuyerToken(buyerCookie?.value);
+    expect(verifiedToken?.phone_number).toBe('+919123456789');
+
+    // Subsequent /api/buyer visit with cookie stays logged in automatically without device_id param
+    const dashRes = await buyerGet(
+      new NextRequest('http://localhost:3000/api/buyer', {
+        headers: { cookie: `${BUYER_COOKIE_NAME}=${buyerCookie!.value}` },
+      })
+    );
+    expect(dashRes.status).toBe(200);
+    const dashJson = await dashRes.json();
+    expect(dashJson.authenticated).toBe(true);
+    expect(dashJson.consumer.device_id).toBe(verifiedToken!.device_id);
   });
 
   it('supports multi-device sign-in and per-device sign-out without breaking active room heartbeats', async () => {

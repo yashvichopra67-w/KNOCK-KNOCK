@@ -11,16 +11,23 @@ export interface Product {
   icon_key: string;
   is_active: boolean;
   needs_admin_audit: boolean;
+  created_by_room?: string | null;
+  is_removed?: boolean;
 }
 
 export interface Retailer {
   room_number: string;
   seller_name: string;
   upi_id: string;
+  phone_number?: string | null;
+  phone_verified_at?: Timestamp | null;
   is_open: boolean;
   offers_delivery: boolean;
   unpaid_dues_inr: number;
   credit_balance_inr: number;
+  billing_cycle_started_at: Timestamp;
+  is_blocked?: boolean;
+  blocked_reason?: string | null;
   closed_until: Timestamp | null;
   last_seen: Timestamp;
   last_assigned_at: Timestamp | null;
@@ -36,10 +43,16 @@ export interface RetailerStock {
   retailer_room: string;
   product_id: string;
   quantity: number;
+  price_inr?: number | null;
+  image_url?: string | null;
 }
 
 export interface ConsumerDevice {
   device_id: string;
+  phone_number?: string | null;
+  phone_verified_at?: Timestamp | null;
+  is_blocked?: boolean;
+  blocked_reason?: string | null;
   current_streak: number;
   strikes_count: number;
   last_strike_at: Timestamp | null;
@@ -51,6 +64,7 @@ export interface ConsumerDevice {
 export type DeliveryType = 'pickup' | 'delivery';
 export type DeliveryFeeInr = 0 | 5;
 export type OrderStatus =
+  | 'pending_acceptance'
   | 'active'
   | 'completed'
   | 'cancelled_buyer'
@@ -66,13 +80,14 @@ export interface Order {
   consumer_room: string | null;
   subtotal_inr: number;
   total_payable_inr: number;
-  commission_inr: 1;
+  commission_inr: number;
   status: OrderStatus;
   rerouted_from_order_id: string | null;
   wrong_attempts: number;
   is_flagged: boolean;
   created_at: Timestamp;
   expires_at: Timestamp;
+  accepted_at?: Timestamp | null;
   completed_at: Timestamp | null;
 }
 
@@ -124,6 +139,23 @@ export interface PlaceOrderInput {
   consumer_room?: string | null;
   excluded_rooms?: string[];
   rerouted_from_order_id?: string | null;
+  target_retailer_room?: string | null;
+}
+
+export interface StorefrontListing {
+  listing_id: string;
+  retailer_room: string;
+  seller_name: string;
+  offers_delivery: boolean;
+  is_busy: boolean;
+  product_id: string;
+  name: string;
+  category: ProductCategory;
+  price_inr: number;
+  image_url: string;
+  icon_key: string;
+  quantity: number;
+  created_by_room: string | null;
 }
 
 export interface RoutingBlockingItem {
@@ -142,6 +174,7 @@ export interface RoutingDiagnostics {
 
 export interface PublicRetailerView extends Retailer {
   is_frozen: boolean;
+  weekly_cycle_ends_at?: Timestamp;
 }
 
 export interface OrderWithItems {
@@ -150,7 +183,7 @@ export interface OrderWithItems {
 }
 
 export interface BuyerOrderView extends OrderWithItems {
-  secret_letter: SecretLetter;
+  secret_letter: SecretLetter | null;
   retailer_name: string;
   retailer_upi_id: string;
 }
@@ -158,4 +191,15 @@ export interface BuyerOrderView extends OrderWithItems {
 export interface SellerOrderView extends OrderWithItems {
   // Intentionally omits secret_letter so seller clients never receive order_secrets.
   keypad_locked: boolean;
+}
+
+export interface PhoneOtpChallenge {
+  id: string;
+  role: 'buyer' | 'retailer';
+  phone_number: string;
+  otp_hash: string;
+  attempts: number;
+  expires_at: Timestamp;
+  verified_at: Timestamp | null;
+  created_at: Timestamp;
 }

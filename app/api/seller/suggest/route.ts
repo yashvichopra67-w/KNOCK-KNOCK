@@ -20,7 +20,11 @@ export async function POST(req: NextRequest) {
     );
     const name = String(body.name ?? '').trim();
     const category = String(body.category ?? '').trim() as ProductCategory;
-    const price = Number(body.uniform_price_inr);
+    const price = Number(body.price_inr ?? body.uniform_price_inr);
+    const quantity =
+      body.quantity !== undefined ? Number(body.quantity) : 1;
+    const imageUrl =
+      typeof body.image_url === 'string' ? body.image_url.trim() : undefined;
 
     if (!VALID_CATEGORIES.has(category)) {
       return NextResponse.json(
@@ -30,17 +34,15 @@ export async function POST(req: NextRequest) {
     }
 
     const engine = getEngine();
-    // Ensure the room exists before accepting a suggestion.
-    await engine.heartbeatRetailer(roomNumber);
-
-    const product = await engine.addProductForAudit({
+    const created = await engine.createRetailerProduct(roomNumber, {
       name,
       category,
-      uniform_price_inr: price,
-      is_active: false,
+      price_inr: price,
+      quantity,
+      image_url: imageUrl,
     });
 
-    return NextResponse.json({ product }, { status: 201 });
+    return NextResponse.json(created, { status: 201 });
   } catch (err) {
     return jsonError(err);
   }

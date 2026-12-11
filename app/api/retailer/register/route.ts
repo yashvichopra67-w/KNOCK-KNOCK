@@ -27,6 +27,9 @@ export async function POST(req: NextRequest) {
       seller_name?: unknown;
       upi_id?: unknown;
       pin?: unknown;
+      phone_number?: unknown;
+      otp?: unknown;
+      otp_challenge_id?: unknown;
       offers_delivery?: unknown;
     };
     try {
@@ -38,11 +41,31 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const retailer = await getEngine().registerRetailer({
+    const phoneNumber = String(body.phone_number ?? '').trim();
+    const otp = String(body.otp ?? '').trim();
+    const otpChallengeId = String(body.otp_challenge_id ?? '').trim();
+
+    if (!phoneNumber || !otp || !otpChallengeId) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Phone number and OTP verification are required for registration.'
+      );
+    }
+
+    const engine = getEngine();
+    const verifiedPhone = await engine.verifyPhoneOtp({
+      challenge_id: otpChallengeId,
+      role: 'retailer',
+      phone_number: phoneNumber,
+      otp,
+    });
+
+    const retailer = await engine.registerRetailer({
       room_number: String(body.room_number ?? ''),
       seller_name: String(body.seller_name ?? ''),
       upi_id: String(body.upi_id ?? ''),
       pin: String(body.pin ?? ''),
+      phone_number: verifiedPhone.phone_number,
       offers_delivery: Boolean(body.offers_delivery),
     });
 

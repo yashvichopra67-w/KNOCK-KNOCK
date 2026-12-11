@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { SECRET_LETTERS } from './constants';
+import { EngineError } from './errors';
 import type { SecretLetter } from './types';
 
 const BCRYPT_ROUNDS = 10;
@@ -16,6 +17,27 @@ export function pickRandomSecretLetter(
   const idx = Math.floor(randomFn() * SECRET_LETTERS.length);
   const clamped = Math.max(0, Math.min(SECRET_LETTERS.length - 1, idx));
   return SECRET_LETTERS[clamped];
+}
+
+export function generateOtpCode(): string {
+  return String(randomInt(100000, 1000000));
+}
+
+export function normalizePhoneNumber(raw: string): string {
+  const cleaned = raw.replace(/[\s\-().]/g, '').trim();
+  if (/^\d{10}$/.test(cleaned)) {
+    return `+91${cleaned}`;
+  }
+  if (/^91\d{10}$/.test(cleaned)) {
+    return `+${cleaned}`;
+  }
+  if (/^\+\d{10,15}$/.test(cleaned)) {
+    return cleaned;
+  }
+  throw new EngineError(
+    'INVALID_INPUT',
+    'Enter a valid 10-digit mobile number (e.g. 9876543210).'
+  );
 }
 
 export function hashPin(pin: string, rounds: number = BCRYPT_ROUNDS): string {

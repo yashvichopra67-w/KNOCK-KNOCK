@@ -13,11 +13,13 @@ export interface DemoRetailerSeedSpec {
   room_number: string;
   seller_name: string;
   upi_id: string;
+  phone_number: string;
   pin: string;
   is_open: boolean;
   offers_delivery: boolean;
   unpaid_dues_inr: number;
   credit_balance_inr: number;
+  cycle_age_days?: number;
   stock: Record<string, number>;
 }
 
@@ -26,6 +28,7 @@ export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
     room_number: '101',
     seller_name: 'Aarav',
     upi_id: 'aarav101@upi',
+    phone_number: '+919800000101',
     pin: '1111',
     is_open: true,
     offers_delivery: true,
@@ -49,6 +52,7 @@ export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
     room_number: '204',
     seller_name: 'Kabir',
     upi_id: 'kabir204@upi',
+    phone_number: '+919800000204',
     pin: '2222',
     is_open: true,
     offers_delivery: false,
@@ -68,6 +72,7 @@ export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
     room_number: '308',
     seller_name: 'Meera',
     upi_id: 'meera308@upi',
+    phone_number: '+919800000308',
     pin: '3333',
     is_open: true,
     offers_delivery: true,
@@ -90,11 +95,13 @@ export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
     room_number: '412',
     seller_name: 'Rohan',
     upi_id: 'rohan412@upi',
+    phone_number: '+919800000412',
     pin: '4444',
     is_open: false,
     offers_delivery: true,
     unpaid_dues_inr: 20,
     credit_balance_inr: 0,
+    cycle_age_days: 8,
     stock: {
       'maggi-2-min-masala': 3,
       'cadbury-dairy-milk-10': 6,
@@ -117,16 +124,25 @@ export function createDemoSeedData(
   const retailers: Retailer[] = [];
   const credentials: RetailerCredential[] = [];
   const stock: RetailerStock[] = [];
+  const nowMs = new Date(nowIso).getTime();
 
   for (const spec of DEMO_RETAILER_SPECS) {
+    const cycleStartIso = spec.cycle_age_days
+      ? new Date(nowMs - spec.cycle_age_days * 24 * 60 * 60 * 1000).toISOString()
+      : nowIso;
     retailers.push({
       room_number: spec.room_number,
       seller_name: spec.seller_name,
       upi_id: spec.upi_id,
+      phone_number: spec.phone_number,
+      phone_verified_at: nowIso,
       is_open: spec.is_open,
       offers_delivery: spec.offers_delivery,
       unpaid_dues_inr: spec.unpaid_dues_inr,
       credit_balance_inr: spec.credit_balance_inr,
+      billing_cycle_started_at: cycleStartIso,
+      is_blocked: false,
+      blocked_reason: null,
       closed_until: null,
       last_seen: nowIso,
       last_assigned_at: null,

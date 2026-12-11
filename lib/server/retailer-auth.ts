@@ -5,7 +5,10 @@ import { isSupabaseConfigured } from '@/lib/supabase/config';
 import { getSupabaseAdminClient } from '@/lib/supabase/server';
 
 export const RETAILER_COOKIE_NAME = 'hosteldrop_retailer_token';
-export const RETAILER_SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours
+export const BUYER_COOKIE_NAME = 'hosteldrop_buyer_token';
+export const PERMANENT_SESSION_TTL_SECONDS = 60 * 60 * 24 * 365 * 10; // 10 years (permanent login)
+export const RETAILER_SESSION_TTL_SECONDS = PERMANENT_SESSION_TTL_SECONDS;
+export const BUYER_SESSION_TTL_SECONDS = PERMANENT_SESSION_TTL_SECONDS;
 export const RETAILER_REALTIME_TTL_SECONDS = 60 * 15; // 15 minutes
 export const RETAILER_LOGIN_MAX_ATTEMPTS = 5;
 export const RETAILER_LOGIN_WINDOW_SECONDS = 15 * 60; // 15 minutes
@@ -110,6 +113,63 @@ export async function requireAuthenticatedRetailerRoom(
   }
 
   return verified.room_number;
+}
+
+export async function signBuyerToken(
+  deviceId: string,
+  phoneNumber: string,
+  ttlSeconds: number = BUYER_SESSION_TTL_SECONDS
+): Promise<string> {
+  const cleanDevice = deviceId.trim();
+  const cleanPhone = phoneNumber.trim();
+  if (!cleanDevice || !cleanPhone) {
+    throw new EngineError(
+      'INVALID_INPUT',
+      'device_id and phone_number are required.'
+    );
+  }
+
+  return new SignJWT({
+    role: 'buyer',
+    device_id: cleanDevice,
+    phone_number: cleanPhone,
+  })
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+    .setSubject(`buyer:${cleanDevice}`)
+    .setIssuedAt()
+    .setExpirationTime(`${ttlSeconds}s`)
+    .sign(getJwtSecretBytes());
+}
+
+export async function verifyBuyerToken(
+  token: string | undefined | null
+): Promise<{ device_id: string; phone_number: string } | null> {
+  if (!token || !token.trim()) {
+    return null;
+  }
+  try {
+    const { payload } = await jwtVerify(token.trim(), getJwtSecretBytes(), {
+      algorithms: ['HS256'],
+    });
+    if (payload.role !== 'buyer') return null;
+    const deviceId =
+      typeof payload.device_id === 'string' ? payload.device_id.trim() : '';
+    const phone =
+      typeof payload.phone_number === 'string'
+        ? payload.phone_number.trim()
+        : '';
+    if (!deviceId || !phone) return null;
+    return { device_id: deviceId, phone_number: phone };
+  } catch {
+    return null;
+  }
+}
+
+export async function getAuthenticatedBuyerFromRequest(
+  req: NextRequest
+): Promise<{ device_id: string; phone_number: string } | null> {
+  const token = req.cookies.get(BUYER_COOKIE_NAME)?.value;
+  return verifyBuyerToken(token);
 }
 
 // --- Login Rate Limiting (5 attempts per 15 minutes per room / IP) ---

@@ -1,10 +1,17 @@
 import type { SecretLetter } from './types';
 
 export const COMMISSION_INR = 1 as const;
+export const COMMISSION_PER_UNIT_INR = 1 as const;
 export const DELIVERY_FEE_INR = 5 as const;
 export const PICKUP_FEE_INR = 0 as const;
 
-export const RETAILER_FREEZE_DUES_THRESHOLD_INR = 20;
+export const WEEKLY_KHATA_CYCLE_DAYS = 7;
+export const WEEKLY_KHATA_CYCLE_MS = WEEKLY_KHATA_CYCLE_DAYS * 24 * 60 * 60 * 1000;
+export const SELLER_ALERT_CHIME_DURATION_MS = 10_000;
+
+export const OTP_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
+export const OTP_MAX_ATTEMPTS = 5;
+
 export const RETAILER_HEARTBEAT_TTL_MS = 3 * 60 * 1000; // 3 minutes
 export const ORDER_EXPIRY_MS = 20 * 60 * 1000; // 20 minutes
 export const BUYER_RECEIVED_FALLBACK_MS = 3 * 60 * 1000; // 3 minutes

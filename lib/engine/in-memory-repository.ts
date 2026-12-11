@@ -10,6 +10,7 @@ import type {
   Order,
   OrderItem,
   OrderSecret,
+  PhoneOtpChallenge,
   Product,
   Retailer,
   RetailerCredential,
@@ -26,12 +27,17 @@ function stockKey(roomNumber: string, productId: string): string {
   return `${roomNumber}::${productId}`;
 }
 
+function isOpenOrderStatus(status: Order['status']): boolean {
+  return status === 'pending_acceptance' || status === 'active';
+}
+
 export interface InMemoryInitialData {
   products?: Product[];
   retailers?: Retailer[];
   credentials?: RetailerCredential[];
   stock?: RetailerStock[];
   consumerDevices?: ConsumerDevice[];
+  otpChallenges?: PhoneOtpChallenge[];
   orders?: Order[];
   orderItems?: OrderItem[];
   orderSecrets?: OrderSecret[];
@@ -45,6 +51,7 @@ export class InMemoryRepository implements EngineRepository {
   private credentials = new Map<string, RetailerCredential>();
   private stock = new Map<string, RetailerStock>();
   private consumerDevices = new Map<string, ConsumerDevice>();
+  private otpChallenges = new Map<string, PhoneOtpChallenge>();
   private orders = new Map<string, Order>();
   private orderItems = new Map<string, OrderItem[]>();
   private orderSecrets = new Map<string, OrderSecret>();
@@ -77,6 +84,11 @@ export class InMemoryRepository implements EngineRepository {
     if (initial?.consumerDevices) {
       for (const d of initial.consumerDevices) {
         this.consumerDevices.set(d.device_id, clone(d));
+      }
+    }
+    if (initial?.otpChallenges) {
+      for (const ch of initial.otpChallenges) {
+        this.otpChallenges.set(ch.id, clone(ch));
       }
     }
     if (initial?.orders) {
@@ -146,6 +158,15 @@ export class InMemoryRepository implements EngineRepository {
     return found ? clone(found) : null;
   }
 
+  async getRetailerByPhone(phoneNumber: string): Promise<Retailer | null> {
+    for (const r of this.retailers.values()) {
+      if (r.phone_number && r.phone_number === phoneNumber) {
+        return clone(r);
+      }
+    }
+    return null;
+  }
+
   async upsertRetailer(retailer: Retailer): Promise<Retailer> {
     const saved = clone(retailer);
     this.retailers.set(saved.room_number, saved);
@@ -182,10 +203,19 @@ export class InMemoryRepository implements EngineRepository {
     return found ? found.quantity : 0;
   }
 
+  async getStockEntry(
+    roomNumber: string,
+    productId: string
+  ): Promise<RetailerStock | null> {
+    const found = this.stock.get(stockKey(roomNumber, productId));
+    return found ? clone(found) : null;
+  }
+
   async setStockItem(
     roomNumber: string,
     productId: string,
-    quantity: number
+    quantity: number,
+    patch?: { price_inr?: number | null; image_url?: string | null }
   ): Promise<RetailerStock> {
     if (!Number.isInteger(quantity) || quantity < 0) {
       throw new EngineError(
@@ -193,10 +223,19 @@ export class InMemoryRepository implements EngineRepository {
         'Stock quantity must be a non-negative integer.'
       );
     }
+    const existing = this.stock.get(stockKey(roomNumber, productId));
     const row: RetailerStock = {
       retailer_room: roomNumber,
       product_id: productId,
       quantity,
+      price_inr:
+        patch?.price_inr !== undefined
+          ? patch.price_inr
+          : (existing?.price_inr ?? null),
+      image_url:
+        patch?.image_url !== undefined
+          ? patch.image_url
+          : (existing?.image_url ?? null),
     };
     this.stock.set(stockKey(roomNumber, productId), row);
     return clone(row);
@@ -206,7 +245,6 @@ export class InMemoryRepository implements EngineRepository {
     roomNumber: string,
     deltas: Array<{ product_id: string; delta: number }>
   ): Promise<void> {
-    // Validate all deltas first so the adjustment is all-or-nothing.
     const nextValues = new Map<string, number>();
     for (const { product_id, delta } of deltas) {
       const current =
@@ -222,12 +260,19 @@ export class InMemoryRepository implements EngineRepository {
       nextValues.set(product_id, updated);
     }
     for (const [product_id, quantity] of nextValues.entries()) {
+      const existing = this.stock.get(stockKey(roomNumber, product_id));
       this.stock.set(stockKey(roomNumber, product_id), {
         retailer_room: roomNumber,
         product_id,
         quantity,
+        price_inr: existing?.price_inr ?? null,
+        image_url: existing?.image_url ?? null,
       });
     }
+  }
+
+  async listConsumerDevices(): Promise<ConsumerDevice[]> {
+    return Array.from(this.consumerDevices.values()).map(clone);
   }
 
   async getConsumerDevice(deviceId: string): Promise<ConsumerDevice | null> {
@@ -235,11 +280,43 @@ export class InMemoryRepository implements EngineRepository {
     return found ? clone(found) : null;
   }
 
+  async getConsumerByPhone(phoneNumber: string): Promise<ConsumerDevice | null> {
+    for (const d of this.consumerDevices.values()) {
+      if (d.phone_number && d.phone_number === phoneNumber) {
+        return clone(d);
+      }
+    }
+    return null;
+  }
+
   async upsertConsumerDevice(
     device: ConsumerDevice
   ): Promise<ConsumerDevice> {
     const saved = clone(device);
     this.consumerDevices.set(saved.device_id, saved);
+    return clone(saved);
+  }
+
+  async createOtpChallenge(
+    challenge: PhoneOtpChallenge
+  ): Promise<PhoneOtpChallenge> {
+    const saved = clone(challenge);
+    this.otpChallenges.set(saved.id, saved);
+    return clone(saved);
+  }
+
+  async getOtpChallenge(
+    challengeId: string
+  ): Promise<PhoneOtpChallenge | null> {
+    const found = this.otpChallenges.get(challengeId);
+    return found ? clone(found) : null;
+  }
+
+  async updateOtpChallenge(
+    challenge: PhoneOtpChallenge
+  ): Promise<PhoneOtpChallenge> {
+    const saved = clone(challenge);
+    this.otpChallenges.set(saved.id, saved);
     return clone(saved);
   }
 
@@ -253,6 +330,12 @@ export class InMemoryRepository implements EngineRepository {
     return all
       .filter((o) => {
         if (filter?.status !== undefined && o.status !== filter.status) {
+          return false;
+        }
+        if (
+          filter?.statuses !== undefined &&
+          !filter.statuses.includes(o.status)
+        ) {
           return false;
         }
         if (filter?.device_id !== undefined && o.device_id !== filter.device_id) {
@@ -284,9 +367,9 @@ export class InMemoryRepository implements EngineRepository {
     items: OrderItem[],
     secret: OrderSecret
   ): Promise<void> {
-    if (order.status === 'active') {
+    if (isOpenOrderStatus(order.status)) {
       for (const existing of this.orders.values()) {
-        if (existing.status !== 'active') continue;
+        if (!isOpenOrderStatus(existing.status)) continue;
         if (existing.device_id === order.device_id) {
           throw new EngineError(
             'ACTIVE_ORDER_EXISTS',

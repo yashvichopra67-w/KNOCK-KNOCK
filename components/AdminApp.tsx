@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  ConsumerDevice,
   Product,
   RewardClaim,
   SellerOrderView,
@@ -16,6 +17,7 @@ import { ProductTile } from './ProductTile';
 
 interface AdminPayload {
   retailers: AdminRetailerSummary[];
+  consumers: ConsumerDevice[];
   flagged_orders: SellerOrderView[];
   recent_orders: SellerOrderView[];
   refusal_logs: SellerRefusalLog[];
@@ -565,9 +567,14 @@ export function AdminApp({
                               >
                                 {r.is_open ? 'Open' : 'Closed'}
                               </span>
-                              {r.is_frozen && (
+                              {r.is_blocked && (
+                                <span className="rounded-full bg-red-700 px-2 py-0.5 text-[10px] font-bold uppercase text-white">
+                                  Blocked
+                                </span>
+                              )}
+                              {r.is_frozen && !r.is_blocked && (
                                 <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold uppercase text-white">
-                                  Frozen
+                                  Weekly Frozen
                                 </span>
                               )}
                               {r.offers_delivery && (
@@ -679,6 +686,42 @@ export function AdminApp({
                                   </button>
                                 </>
                               )}
+                              {r.is_blocked ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    runAction(
+                                      {
+                                        action: 'unblock_retailer',
+                                        room_number: r.room_number,
+                                      },
+                                      `Unblocked Room ${r.room_number}.`
+                                    )
+                                  }
+                                  className="rounded-lg border border-emerald-500/50 bg-[var(--hd-success-soft)] px-2.5 py-1.5 font-bold text-emerald-800 dark:text-cyan-300"
+                                >
+                                  Unblock
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    runAction(
+                                      {
+                                        action: 'block_retailer',
+                                        room_number: r.room_number,
+                                        reason: 'Blocked by Admin moderation',
+                                      },
+                                      `Blocked Room ${r.room_number}.`
+                                    )
+                                  }
+                                  className="rounded-lg bg-red-600 px-2.5 py-1.5 font-bold text-white"
+                                >
+                                  Block
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -687,6 +730,104 @@ export function AdminApp({
                   </tbody>
                 </table>
               </div>
+            </section>
+
+            {/* Buyer Accounts Moderation */}
+            <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-black">
+                  Buyer Accounts Moderation ({data?.consumers?.length ?? 0})
+                </h2>
+                <span className="text-[11px] text-[var(--hd-text-secondary)]">
+                  Freeze / block buyer accounts at any time
+                </span>
+              </div>
+              {!data?.consumers || data.consumers.length === 0 ? (
+                <p className="mt-2 text-xs text-[var(--hd-text-secondary)]">
+                  No registered buyer accounts yet.
+                </p>
+              ) : (
+                <div className="mt-3 space-y-2 text-xs">
+                  {data.consumers.map((c) => {
+                    const strikeFrozen =
+                      c.frozen_until !== null &&
+                      nowMs > 0 &&
+                      new Date(c.frozen_until).getTime() > nowMs;
+                    return (
+                      <div
+                        key={c.device_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-3 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-black">
+                              {c.phone_number || 'Unverified Device'}
+                            </span>
+                            <span className="font-mono text-[11px] text-[var(--hd-text-secondary)]">
+                              ({c.device_id})
+                            </span>
+                            {c.is_blocked && (
+                              <span className="rounded-full bg-red-700 px-2 py-0.5 text-[10px] font-black uppercase text-white">
+                                Blocked
+                              </span>
+                            )}
+                            {!c.is_blocked && strikeFrozen && (
+                              <span className="rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-black uppercase text-white">
+                                Strike Frozen
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-[var(--hd-text-secondary)]">
+                            Streak: {c.current_streak} • Strikes: {c.strikes_count}
+                            {c.phone_verified_at
+                              ? ` • Verified ${formatISTDateTime(c.phone_verified_at)}`
+                              : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {c.is_blocked || strikeFrozen ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                runAction(
+                                  {
+                                    action: 'unblock_buyer',
+                                    device_id: c.device_id,
+                                  },
+                                  `Unblocked buyer ${c.phone_number || c.device_id}.`
+                                )
+                              }
+                              className="rounded-lg border border-emerald-500/50 bg-[var(--hd-success-soft)] px-2.5 py-1.5 font-bold text-emerald-800 dark:text-cyan-300"
+                            >
+                              Unblock / Unfreeze
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                runAction(
+                                  {
+                                    action: 'block_buyer',
+                                    device_id: c.device_id,
+                                    reason: 'Blocked by Admin moderation',
+                                  },
+                                  `Blocked buyer ${c.phone_number || c.device_id}.`
+                                )
+                              }
+                              className="rounded-lg bg-red-600 px-2.5 py-1.5 font-bold text-white"
+                            >
+                              Block Buyer
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
 
             {/* Product Images (Generate & Upload) */}
@@ -907,6 +1048,11 @@ export function AdminApp({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <p className="truncate font-black">{p.name}</p>
+                            {p.created_by_room && (
+                              <span className="rounded bg-[#0C831F]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#0C831F] dark:bg-[#06B6D4]/20 dark:text-[#06B6D4]">
+                                Room {p.created_by_room}
+                              </span>
+                            )}
                             {p.needs_admin_audit && (
                               <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-black uppercase text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
                                 Needs Audit
@@ -984,47 +1130,47 @@ export function AdminApp({
                           />
                         </label>
 
-                        {/* Approve / Toggle Active */}
-                        {p.needs_admin_audit ? (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              runAction(
-                                {
-                                  action: 'audit_product',
-                                  product_id: p.id,
-                                  is_active: true,
-                                  needs_admin_audit: false,
-                                },
-                                `Approved & activated "${p.name}".`
-                              )
-                            }
-                            className="rounded-lg bg-[#0C831F] px-2.5 py-1 font-extrabold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
-                          >
-                            Approve &amp; Activate
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              runAction({
+                        {/* Hide / Show & Remove Product Moderation */}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(
+                              {
                                 action: 'audit_product',
                                 product_id: p.id,
                                 is_active: !p.is_active,
                                 needs_admin_audit: false,
-                              })
-                            }
-                            className={`rounded-lg border px-2.5 py-1 font-bold ${
+                              },
                               p.is_active
-                                ? 'border-emerald-500/40 bg-[var(--hd-success-soft)] text-emerald-800 dark:text-cyan-300'
-                                : 'border-[var(--hd-border)] bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
-                            }`}
-                          >
-                            {p.is_active ? 'Active' : 'Inactive'}
-                          </button>
-                        )}
+                                ? `Hidden "${p.name}" from storefront.`
+                                : `Restored "${p.name}" to storefront.`
+                            )
+                          }
+                          className={`rounded-lg border px-2.5 py-1 font-bold ${
+                            p.is_active
+                              ? 'border-emerald-500/40 bg-[var(--hd-success-soft)] text-emerald-800 dark:text-cyan-300'
+                              : 'border-[var(--hd-border)] bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
+                          }`}
+                        >
+                          {p.is_active ? 'Visible (Hide)' : 'Hidden (Show)'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(
+                              {
+                                action: 'remove_product',
+                                product_id: p.id,
+                              },
+                              `Removed "${p.name}" from storefront.`
+                            )
+                          }
+                          className="rounded-lg bg-red-600 px-2.5 py-1 font-bold text-white"
+                        >
+                          Remove
+                        </button>
                       </div>
                     </div>
                   );

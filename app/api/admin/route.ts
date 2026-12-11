@@ -84,9 +84,43 @@ export async function POST(req: NextRequest) {
           name: body.name,
           category: body.category,
           uniform_price_inr: Number(body.uniform_price_inr),
-          is_active: body.is_active ?? false,
+          is_active: body.is_active ?? true,
         });
         return NextResponse.json({ product }, { status: 201 });
+      }
+      case 'remove_product': {
+        const product = await engine.removeProductByAdmin(body.product_id);
+        return NextResponse.json({ product });
+      }
+      case 'block_retailer': {
+        const retailer = await engine.setRetailerBlocked(
+          body.room_number,
+          true,
+          body.reason
+        );
+        return NextResponse.json({ retailer });
+      }
+      case 'unblock_retailer': {
+        const retailer = await engine.setRetailerBlocked(
+          body.room_number,
+          false
+        );
+        return NextResponse.json({ retailer });
+      }
+      case 'block_buyer': {
+        const consumer = await engine.setConsumerBlocked(
+          body.device_id,
+          true,
+          body.reason
+        );
+        return NextResponse.json({ consumer });
+      }
+      case 'unblock_buyer': {
+        const consumer = await engine.setConsumerBlocked(
+          body.device_id,
+          false
+        );
+        return NextResponse.json({ consumer });
       }
       case 'touch_all_open_retailers': {
         const adminData = await engine.getAdminDashboardData();

@@ -4,6 +4,7 @@ import type {
   OrderItem,
   OrderSecret,
   OrderStatus,
+  PhoneOtpChallenge,
   Product,
   Retailer,
   RetailerCredential,
@@ -15,6 +16,7 @@ import type {
 
 export interface OrderFilter {
   status?: OrderStatus;
+  statuses?: OrderStatus[];
   device_id?: string;
   retailer_room?: string;
   is_flagged?: boolean;
@@ -35,20 +37,23 @@ export interface EngineStore {
   // Retailers
   listRetailers(): Promise<Retailer[]>;
   getRetailerByRoom(roomNumber: string): Promise<Retailer | null>;
+  getRetailerByPhone(phoneNumber: string): Promise<Retailer | null>;
   upsertRetailer(retailer: Retailer): Promise<Retailer>;
 
   // Retailer credentials (server-only, never exposed to client queries)
   getRetailerCredential(roomNumber: string): Promise<RetailerCredential | null>;
   setRetailerCredential(credential: RetailerCredential): Promise<void>;
 
-  // Retailer stock
+  // Retailer stock & per-retailer listing overrides
   listAllStock(): Promise<RetailerStock[]>;
   getRetailerStock(roomNumber: string): Promise<RetailerStock[]>;
   getStockItem(roomNumber: string, productId: string): Promise<number>;
+  getStockEntry(roomNumber: string, productId: string): Promise<RetailerStock | null>;
   setStockItem(
     roomNumber: string,
     productId: string,
-    quantity: number
+    quantity: number,
+    patch?: { price_inr?: number | null; image_url?: string | null }
   ): Promise<RetailerStock>;
   adjustStockItems(
     roomNumber: string,
@@ -56,8 +61,15 @@ export interface EngineStore {
   ): Promise<void>;
 
   // Consumer devices
+  listConsumerDevices(): Promise<ConsumerDevice[]>;
   getConsumerDevice(deviceId: string): Promise<ConsumerDevice | null>;
+  getConsumerByPhone(phoneNumber: string): Promise<ConsumerDevice | null>;
   upsertConsumerDevice(device: ConsumerDevice): Promise<ConsumerDevice>;
+
+  // Phone OTP challenges (server-only)
+  createOtpChallenge(challenge: PhoneOtpChallenge): Promise<PhoneOtpChallenge>;
+  getOtpChallenge(challengeId: string): Promise<PhoneOtpChallenge | null>;
+  updateOtpChallenge(challenge: PhoneOtpChallenge): Promise<PhoneOtpChallenge>;
 
   // Orders & order items
   getOrderById(orderId: string): Promise<Order | null>;
@@ -88,7 +100,6 @@ export interface EngineRepository extends EngineStore {
   /**
    * Executes a multi-step domain operation atomically.
    * InMemoryRepository serializes execution with an async mutex.
-   * A future SupabaseRepository can execute via RPC or transactional store.
    */
   runInTransaction<T>(work: (store: EngineStore) => Promise<T>): Promise<T>;
 }
