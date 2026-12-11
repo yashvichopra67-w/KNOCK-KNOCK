@@ -3,6 +3,8 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  BlindBundleMatchResult,
+  BlindStorefrontProduct,
   BuyerOrderView,
   ConsumerDevice,
   DeliveryType,
@@ -10,7 +12,6 @@ import type {
   RewardClaim,
   RewardGiftType,
   RoutingDiagnostics,
-  StorefrontListing,
 } from '@/lib/engine/types';
 import {
   BUYER_NOT_RESPONDING_FALLBACK_MS,
@@ -48,7 +49,7 @@ export function BuyerApp() {
   const [deviceId, setDeviceId] = useState<string>('');
   const [savedRoom, setSavedRoom] = useState<string>('');
   const [roomPromptOpen, setRoomPromptOpen] = useState(false);
-  const [listings, setListings] = useState<StorefrontListing[]>([]);
+  const [products, setProducts] = useState<BlindStorefrontProduct[]>([]);
   const [onlineSellersCount, setOnlineSellersCount] = useState<number | null>(
     null
   );
@@ -75,14 +76,15 @@ export function BuyerApp() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [category, setCategory] = useState<'all' | ProductCategory>('all');
-  // Bag keys are listing_id (`${retailer_room}::${product_id}`)
+  // Bag keys are strictly neutral product_id (zero seller identifiers in client state)
   const [bag, setBag] = useState<Record<string, number>>({});
-  const [showAllSellersWhileInBag, setShowAllSellersWhileInBag] =
-    useState(false);
-  const [pendingSwapListing, setPendingSwapListing] =
-    useState<StorefrontListing | null>(null);
+  const [candidateToken, setCandidateToken] = useState<string | null>(null);
+  const [syncedBundle, setSyncedBundle] = useState<{
+    key: string;
+    result: BlindBundleMatchResult;
+  } | null>(null);
+
   const [deliveryType, setDeliveryType] = useState<DeliveryType>('pickup');
-  const [showConfirm, setShowConfirm] = useState(false);
   const [stripExpanded, setStripExpanded] = useState(true);
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -95,8 +97,12 @@ export function BuyerApp() {
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
 
   const roomInputRef = useRef<HTMLInputElement | null>(null);
-  const swapDialogRef = useRef<HTMLDialogElement | null>(null);
-  const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
+  const candidateTokenRef = useRef<string | null>(null);
+  const bundleReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    candidateTokenRef.current = candidateToken;
+  }, [candidateToken]);
 
   const refreshData = useCallback(async (devId: string) => {
     const [catRes, buyerRes] = await Promise.all([
@@ -108,7 +114,7 @@ export function BuyerApp() {
 
     if (catRes.ok) {
       const catJson = await catRes.json();
-      setListings(catJson.listings ?? []);
+      setProducts(catJson.products ?? []);
       setOnlineSellersCount(
         typeof catJson.online_sellers_count === 'number'
           ? catJson.online_sellers_count
@@ -179,27 +185,66 @@ export function BuyerApp() {
     };
   }, []);
 
-  // Sync native <dialog> for Swiggy-style cart swap
-  useEffect(() => {
-    const dlg = swapDialogRef.current;
-    if (!dlg) return;
-    if (pendingSwapListing && !dlg.open) {
-      dlg.showModal();
-    } else if (!pendingSwapListing && dlg.open) {
-      dlg.close();
-    }
-  }, [pendingSwapListing]);
+  // Silent blind seller bundling whenever bag, deliveryType, or savedRoom changes
+  const bagEntriesKey = useMemo(
+    () =>
+      Object.entries(bag)
+        .filter(([, qty]) => qty > 0)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([pid, qty]) => `${pid}:${qty}`)
+        .join('|'),
+    [bag]
+  );
 
-  // Sync native <dialog> for Confirm/Purchase sheet
+  const bundleContextKey = `${bagEntriesKey}::${deliveryType}::${savedRoom.trim()}`;
+  const sameSellerBundle =
+    bagEntriesKey && syncedBundle?.key === bundleContextKey
+      ? syncedBundle.result
+      : null;
+  const bundleSyncing =
+    Boolean(bagEntriesKey) && syncedBundle?.key !== bundleContextKey;
+
   useEffect(() => {
-    const dlg = confirmDialogRef.current;
-    if (!dlg) return;
-    if (showConfirm && !dlg.open) {
-      dlg.showModal();
-    } else if (!showConfirm && dlg.open) {
-      dlg.close();
+    if (!bagEntriesKey) {
+      bundleReqSeqRef.current += 1;
+      return;
     }
-  }, [showConfirm]);
+
+    const items = bagEntriesKey.split('|').map((pair) => {
+      const [product_id, qtyStr] = pair.split(':');
+      return { product_id, quantity: Number(qtyStr) };
+    });
+
+    const seq = ++bundleReqSeqRef.current;
+    const controller = new AbortController();
+
+    void fetch('/api/catalog/same-seller', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        items,
+        delivery_type: deliveryType,
+        consumer_room: savedRoom.trim() || null,
+        device_id: deviceId || undefined,
+        candidate_token: candidateTokenRef.current,
+      }),
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as BlindBundleMatchResult;
+      })
+      .then((data) => {
+        if (seq !== bundleReqSeqRef.current || !data) return;
+        setCandidateToken(data.candidate_token ?? null);
+        setSyncedBundle({ key: bundleContextKey, result: data });
+      })
+      .catch(() => {
+        // Ignore aborted sync calls
+      });
+
+    return () => controller.abort();
+  }, [bagEntriesKey, bundleContextKey, deliveryType, savedRoom, deviceId]);
 
   const handleRequestBuyerOtp = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -284,29 +329,54 @@ export function BuyerApp() {
     }
   };
 
-  const listingMap = useMemo(
-    () => new Map(listings.map((l) => [l.listing_id, l])),
-    [listings]
+  const productMap = useMemo(
+    () => new Map(products.map((p) => [p.id, p])),
+    [products]
   );
+
+  const matchedBagMetaMap = useMemo(() => {
+    const map = new Map<string, { price_inr: number; max_quantity: number }>();
+    if (sameSellerBundle?.matched) {
+      for (const item of sameSellerBundle.bag_items) {
+        map.set(item.product_id, {
+          price_inr: item.price_inr,
+          max_quantity: item.max_quantity,
+        });
+      }
+    }
+    return map;
+  }, [sameSellerBundle]);
 
   const bagItems = useMemo(() => {
     return Object.entries(bag)
       .filter(([, qty]) => qty > 0)
-      .map(([listingId, quantity]) => {
-        const listing = listingMap.get(listingId);
-        return listing ? { listing, quantity } : null;
+      .map(([productId, quantity]) => {
+        const product = productMap.get(productId);
+        if (!product) return null;
+        const matchedMeta = matchedBagMetaMap.get(productId);
+        return {
+          product,
+          quantity,
+          unitPrice: matchedMeta?.price_inr ?? product.price_inr,
+          maxQuantity:
+            matchedMeta?.max_quantity ?? product.max_single_room_quantity,
+        };
       })
       .filter(
-        (x): x is { listing: StorefrontListing; quantity: number } => x !== null
+        (
+          x
+        ): x is {
+          product: BlindStorefrontProduct;
+          quantity: number;
+          unitPrice: number;
+          maxQuantity: number;
+        } => x !== null
       );
-  }, [bag, listingMap]);
-
-  const bagRetailerRoom = bagItems[0]?.listing.retailer_room ?? null;
-  const bagSellerName = bagItems[0]?.listing.seller_name ?? null;
+  }, [bag, productMap, matchedBagMetaMap]);
 
   const bagCount = bagItems.reduce((sum, item) => sum + item.quantity, 0);
   const subtotal = bagItems.reduce(
-    (sum, item) => sum + item.listing.price_inr * item.quantity,
+    (sum, item) => sum + item.unitPrice * item.quantity,
     0
   );
   const deliveryFee = deliveryType === 'delivery' ? 5 : 0;
@@ -341,7 +411,11 @@ export function BuyerApp() {
     isConsumerBlocked ||
     !isBuyerAuthenticated;
 
-  const updateBagQty = (listing: StorefrontListing, delta: number) => {
+  const updateBagQty = (
+    productId: string,
+    delta: number,
+    maxAllowed: number
+  ) => {
     if (!isBuyerAuthenticated) {
       setBanner({
         type: 'error',
@@ -349,58 +423,37 @@ export function BuyerApp() {
       });
       return;
     }
-    if (isOrderingLocked || listing.is_busy) return;
+    if (isOrderingLocked) return;
     setBanner(null);
 
-    if (
-      delta > 0 &&
-      bagRetailerRoom &&
-      bagRetailerRoom !== listing.retailer_room
-    ) {
-      // Swiggy-style cart swap prompt
-      setPendingSwapListing(listing);
-      return;
+    const current = bag[productId] ?? 0;
+    const cap = maxAllowed > 0 ? maxAllowed : current;
+    const nextQty = Math.min(cap, Math.max(0, current + delta));
+    const nextBag = { ...bag };
+    if (nextQty === 0) {
+      delete nextBag[productId];
+    } else {
+      nextBag[productId] = nextQty;
     }
-
-    setBag((prev) => {
-      const nextQty = Math.min(
-        listing.quantity,
-        Math.max(0, (prev[listing.listing_id] ?? 0) + delta)
-      );
-      if (nextQty === 0) {
-        const copy = { ...prev };
-        delete copy[listing.listing_id];
-        return copy;
-      }
-      return { ...prev, [listing.listing_id]: nextQty };
-    });
-  };
-
-  const confirmCartSwap = () => {
-    if (!pendingSwapListing) return;
-    setBag({ [pendingSwapListing.listing_id]: 1 });
-    setShowAllSellersWhileInBag(false);
-    setPendingSwapListing(null);
-    setBanner({
-      type: 'info',
-      text: `Swapped bag to Room ${pendingSwapListing.retailer_room} (${pendingSwapListing.seller_name}).`,
-    });
+    setBag(nextBag);
+    if (Object.keys(nextBag).length === 0) {
+      setCandidateToken(null);
+      setSyncedBundle(null);
+    }
   };
 
   const adjustBlockingItem = (productId: string, maxAllowed: number) => {
-    setBag((prev) => {
-      const copy = { ...prev };
-      for (const key of Object.keys(copy)) {
-        if (key.endsWith(`::${productId}`)) {
-          if (maxAllowed <= 0) {
-            delete copy[key];
-          } else {
-            copy[key] = maxAllowed;
-          }
-        }
-      }
-      return copy;
-    });
+    const nextBag = { ...bag };
+    if (maxAllowed <= 0) {
+      delete nextBag[productId];
+    } else {
+      nextBag[productId] = maxAllowed;
+    }
+    setBag(nextBag);
+    if (Object.keys(nextBag).length === 0) {
+      setCandidateToken(null);
+      setSyncedBundle(null);
+    }
     setBanner(null);
   };
 
@@ -408,7 +461,11 @@ export function BuyerApp() {
     if (!deviceId || bagItems.length === 0 || isOrderingLocked) return;
     if (deliveryType === 'delivery' && !savedRoom.trim()) {
       setRoomPromptOpen(true);
-      roomInputRef.current?.focus();
+      setBanner({
+        type: 'info',
+        text: 'Enter your room number above for Room Delivery before placing your order.',
+      });
+      setTimeout(() => roomInputRef.current?.focus(), 50);
       return;
     }
 
@@ -422,31 +479,33 @@ export function BuyerApp() {
           device_id: deviceId,
           delivery_type: deliveryType,
           consumer_room: savedRoom.trim() || null,
-          target_retailer_room: bagRetailerRoom,
+          candidate_token: candidateToken,
           items: bagItems.map((b) => ({
-            product_id: b.listing.product_id,
+            product_id: b.product.id,
             quantity: b.quantity,
           })),
         }),
       });
       const json = await res.json();
       if (!res.ok) {
-        setShowConfirm(false);
         setBanner({
           type: 'error',
-          text: json.error ?? 'Failed to send buy request.',
+          text: json.error ?? 'Failed to place order.',
           diagnostics: json.diagnostics ?? null,
         });
         void refreshData(deviceId);
         return;
       }
       setBag({});
-      setShowConfirm(false);
-      setShowAllSellersWhileInBag(false);
+      setCandidateToken(null);
+      setSyncedBundle(null);
       setStripExpanded(true);
+      const isNowActive = json.order_view?.order?.status === 'active';
       setBanner({
-        type: 'info',
-        text: `Buy request sent to Room ${json.order_view.order.retailer_room}! Waiting for the seller to accept before confirming your order.`,
+        type: isNowActive ? 'success' : 'info',
+        text: isNowActive
+          ? `Order confirmed in Room ${json.order_view.order.retailer_room}! Show letter "${json.order_view.secret_letter}" at handover.`
+          : 'Order request sent! Seller room, UPI ID, full bill & handover code will unlock as soon as the seller accepts.',
       });
       await refreshData(deviceId);
     } finally {
@@ -496,7 +555,7 @@ export function BuyerApp() {
         } else if (json.rerouted_order) {
           setBanner({
             type: 'success',
-            text: `Buy request rerouted to Room ${json.rerouted_order.order.retailer_room}!`,
+            text: 'Order request rerouted to another eligible seller!',
           });
         } else {
           setBanner({
@@ -550,34 +609,14 @@ export function BuyerApp() {
   };
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
-  const filteredListings = listings.filter((l) => {
-    if (
-      bagRetailerRoom &&
-      !showAllSellersWhileInBag &&
-      l.retailer_room !== bagRetailerRoom
-    ) {
-      return false;
-    }
-    const matchesCategory = category === 'all' || l.category === category;
+  const filteredProducts = products.filter((p) => {
+    const matchesCategory = category === 'all' || p.category === category;
     const matchesSearch =
       !normalizedSearch ||
-      l.name.toLowerCase().includes(normalizedSearch) ||
-      l.category.toLowerCase().includes(normalizedSearch) ||
-      l.seller_name.toLowerCase().includes(normalizedSearch) ||
-      l.retailer_room.toLowerCase().includes(normalizedSearch);
+      p.name.toLowerCase().includes(normalizedSearch) ||
+      p.category.toLowerCase().includes(normalizedSearch);
     return matchesCategory && matchesSearch;
   });
-
-  // Same-retailer follow-up suggestions for checkout sheet
-  const sameSellerSuggestions = useMemo(() => {
-    if (!bagRetailerRoom) return [];
-    return listings.filter(
-      (l) =>
-        l.retailer_room === bagRetailerRoom &&
-        (bag[l.listing_id] ?? 0) === 0 &&
-        l.quantity > 0
-    );
-  }, [listings, bagRetailerRoom, bag]);
 
   const streakCount = consumer?.current_streak ?? 0;
   const streakProgressPct = Math.min(
@@ -587,6 +626,7 @@ export function BuyerApp() {
 
   const isPendingAcceptance =
     activeOrder?.order.status === 'pending_acceptance';
+  const isOrderActiveConfirmed = activeOrder?.order.status === 'active';
   const activeRefCreatedMs = activeOrder
     ? new Date(
         activeOrder.order.accepted_at ?? activeOrder.order.created_at
@@ -596,7 +636,7 @@ export function BuyerApp() {
     ? new Date(activeOrder.order.expires_at).getTime()
     : 0;
   const elapsedMs =
-    activeOrder && !isPendingAcceptance && effectiveNowMs > 0
+    activeOrder && isOrderActiveConfirmed && effectiveNowMs > 0
       ? Math.max(0, effectiveNowMs - activeRefCreatedMs)
       : 0;
   const expiresInSec =
@@ -604,11 +644,17 @@ export function BuyerApp() {
       ? Math.max(0, (activeExpiresMs - effectiveNowMs) / 1000)
       : 0;
   const canMarkReceived =
-    !isPendingAcceptance && elapsedMs >= BUYER_RECEIVED_FALLBACK_MS;
+    isOrderActiveConfirmed && elapsedMs >= BUYER_RECEIVED_FALLBACK_MS;
   const canReportNotResponding =
-    !isPendingAcceptance && elapsedMs >= BUYER_NOT_RESPONDING_FALLBACK_MS;
+    isOrderActiveConfirmed && elapsedMs >= BUYER_NOT_RESPONDING_FALLBACK_MS;
 
   const noSellersOnline = loaded && onlineSellersCount === 0;
+  const sameSellerItems = sameSellerBundle?.same_seller_items ?? [];
+  const bagHasSplitWarning =
+    bagCount > 0 &&
+    !bundleSyncing &&
+    sameSellerBundle !== null &&
+    !sameSellerBundle.matched;
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--hd-bg)] text-[var(--hd-text)]">
@@ -619,7 +665,7 @@ export function BuyerApp() {
 
       <main
         className={`mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3.5 px-3.5 py-4 sm:px-4 ${
-          activeOrder ? 'pb-72' : bagCount > 0 ? 'pb-28' : 'pb-12'
+          activeOrder ? 'pb-72' : bagCount > 0 ? 'pb-36' : 'pb-12'
         }`}
       >
         {/* One-Time Phone & OTP Registration Card */}
@@ -766,8 +812,9 @@ export function BuyerApp() {
                   Ordering Temporarily Paused
                 </h1>
                 <p className="mt-1 text-xs leading-relaxed text-red-800/90 dark:text-red-200/90">
-                  This device accumulated {consumer?.strikes_count ?? 2} cancellation
-                  strikes within 24 hours. New orders are frozen until{' '}
+                  This device accumulated {consumer?.strikes_count ?? 2}{' '}
+                  cancellation strikes within 24 hours. New orders are frozen
+                  until{' '}
                   <strong>{formatISTDateTime(consumer!.frozen_until!)}</strong>.
                 </p>
               </div>
@@ -816,8 +863,8 @@ export function BuyerApp() {
 
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--hd-text-secondary)]">
             <span>
-              Streak increases by <strong>+1</strong> only on completed orders and{' '}
-              <strong>resets to 0</strong> on active order cancellation.
+              Streak increases by <strong>+1</strong> only on completed orders
+              and <strong>resets to 0</strong> on active order cancellation.
             </span>
             <span className="font-semibold">
               Strikes: {activeStrikesCount}/2
@@ -915,7 +962,7 @@ export function BuyerApp() {
                 >
                   {deliveryType === 'delivery'
                     ? 'Enter your room number for delivery (saved locally only)'
-                    : 'Saved Room (stored locally in browser)'}
+                    : 'Your Room (saved locally — never self-routed)'}
                 </label>
                 {deliveryType === 'delivery' &&
                   loaded &&
@@ -940,17 +987,17 @@ export function BuyerApp() {
           )}
         </section>
 
-        {/* Active Order Locked State Notice */}
+        {/* Active / Pending Order Locked State Notice */}
         {activeOrder && (
           <section className="rounded-2xl border border-[#F8CB46] bg-[#F8CB46]/15 p-3.5 text-xs dark:border-[#06B6D4]/50 dark:bg-[#06B6D4]/10">
             <p className="font-bold">
               {isPendingAcceptance
-                ? `Buy Request Pending — Waiting for Room ${activeOrder.order.retailer_room} to Accept`
-                : `Active Order Locked — Room ${activeOrder.order.retailer_room} in progress`}
+                ? 'Order Request Pending — Waiting for an Eligible Seller to Accept'
+                : `Active Order Confirmed — Room ${activeOrder.order.retailer_room} in progress`}
             </p>
             <p className="mt-0.5 text-[var(--hd-text-secondary)]">
               {isPendingAcceptance
-                ? 'Your order will be confirmed as soon as the seller accepts your request.'
+                ? 'Seller room, UPI ID, full receipt, and handover code will appear as soon as the seller accepts.'
                 : 'You can place one order at a time. Complete or cancel your current order below before starting another bag.'}
             </p>
           </section>
@@ -982,6 +1029,11 @@ export function BuyerApp() {
               banner.diagnostics.blocking_items.length > 0 && (
                 <div className="mt-3 rounded-xl border border-current/20 bg-[var(--hd-surface)] p-3 text-[var(--hd-text)]">
                   <p className="font-bold">Single-Room Fulfillment Guidance</p>
+                  <p className="mt-0.5 text-[11px] text-[var(--hd-text-secondary)]">
+                    Every order must come from a single seller room. Adjust or
+                    remove blocking item(s) below — you can place a second order
+                    once the first completes.
+                  </p>
                   <ul className="mt-2 space-y-2">
                     {banner.diagnostics.blocking_items.map((item) => (
                       <li
@@ -1002,12 +1054,15 @@ export function BuyerApp() {
                           onClick={() =>
                             adjustBlockingItem(
                               item.product_id,
-                              item.max_available_in_any_eligible_room
+                              item.reason === 'split_across_rooms'
+                                ? 0
+                                : item.max_available_in_any_eligible_room
                             )
                           }
                           className="shrink-0 rounded-lg bg-[#0C831F] px-2.5 py-1 text-[11px] font-bold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
                         >
-                          {item.max_available_in_any_eligible_room === 0
+                          {item.reason === 'split_across_rooms' ||
+                          item.max_available_in_any_eligible_room === 0
                             ? 'Remove'
                             : `Set to ${item.max_available_in_any_eligible_room}`}
                         </button>
@@ -1051,49 +1106,85 @@ export function BuyerApp() {
                 All online sellers are currently fulfilling an active order
               </p>
               <p className="mt-0.5 text-[var(--hd-text-secondary)]">
-                Listings will refresh automatically as soon as a room becomes
+                Availability will refresh automatically as soon as a room becomes
                 free.
               </p>
             </section>
           )}
 
-        {/* Single-Seller Bag Filter Banner */}
-        {bagRetailerRoom && (
-          <section className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#0C831F]/40 bg-[#0C831F]/10 px-3.5 py-2.5 text-xs dark:border-[#06B6D4]/40 dark:bg-[#06B6D4]/10">
-            <div>
-              <p className="font-extrabold text-[#0C831F] dark:text-[#06B6D4]">
-                Shopping from Room {bagRetailerRoom} ({bagSellerName})
-              </p>
-              <p className="text-[11px] text-[var(--hd-text-secondary)]">
-                {showAllSellersWhileInBag
-                  ? 'Viewing all sellers — adding from another room prompts a bag swap.'
-                  : `Showing follow-up items sold by Room ${bagRetailerRoom} only.`}
-              </p>
+        {/* Blind Single-Seller Bundling Shelf ("This seller also has") */}
+        {bagCount > 0 && !activeOrder && sameSellerItems.length > 0 && (
+          <section
+            aria-label="This seller also has"
+            className="rounded-2xl border border-[#0C831F]/40 bg-[#0C831F]/5 p-3.5 shadow-xs dark:border-[#06B6D4]/40 dark:bg-[#06B6D4]/10"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-black text-[#0C831F] dark:text-[#06B6D4]">
+                  This seller also has
+                </p>
+                <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                  Add more from the same room into this single order (seller
+                  stays hidden until confirmed)
+                </p>
+              </div>
+              {bundleSyncing && (
+                <span className="text-[10px] font-bold uppercase text-[var(--hd-text-secondary)]">
+                  Syncing...
+                </span>
+              )}
             </div>
-            <div className="flex gap-1.5">
-              <button
-                type="button"
-                onClick={() => setShowAllSellersWhileInBag(false)}
-                className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${
-                  !showAllSellersWhileInBag
-                    ? 'bg-[#0C831F] text-white dark:bg-[#06B6D4] dark:text-[#0B1120]'
-                    : 'border border-[var(--hd-border)] bg-[var(--hd-surface)]'
-                }`}
-              >
-                Room {bagRetailerRoom} Only
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowAllSellersWhileInBag(true)}
-                className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${
-                  showAllSellersWhileInBag
-                    ? 'bg-[#0C831F] text-white dark:bg-[#06B6D4] dark:text-[#0B1120]'
-                    : 'border border-[var(--hd-border)] bg-[var(--hd-surface)]'
-                }`}
-              >
-                Browse All Sellers
-              </button>
+
+            <div className="no-scrollbar mt-2.5 flex gap-2.5 overflow-x-auto pb-1">
+              {sameSellerItems.map((item) => (
+                <div
+                  key={item.product_id}
+                  className="flex w-36 shrink-0 flex-col justify-between rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-2.5 shadow-xs"
+                >
+                  <div>
+                    <ProductTile
+                      name={item.name}
+                      category={item.category}
+                      iconKey={item.icon_key}
+                      imageUrl={item.image_url}
+                      size="md"
+                    />
+                    <p className="mt-2 line-clamp-2 min-h-[2rem] text-xs font-bold leading-snug">
+                      {item.name}
+                    </p>
+                    <p className="mt-0.5 text-[10px] font-medium text-[var(--hd-text-secondary)]">
+                      Same room • {item.max_quantity} left
+                    </p>
+                  </div>
+                  <div className="mt-2 flex items-center justify-between gap-1">
+                    <span className="text-xs font-black">₹{item.price_inr}</span>
+                    <button
+                      type="button"
+                      disabled={isOrderingLocked}
+                      onClick={() =>
+                        updateBagQty(item.product_id, 1, item.max_quantity)
+                      }
+                      className="rounded-lg border border-[#0C831F] bg-[#0C831F]/10 px-2.5 py-1 text-[11px] font-extrabold text-[#0C831F] transition active:scale-95 disabled:opacity-40 dark:border-[#06B6D4] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]"
+                    >
+                      + ADD
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
+          </section>
+        )}
+
+        {/* Split-Across-Rooms Notice if user manually picked incompatible items */}
+        {bagHasSplitWarning && (
+          <section className="rounded-2xl border border-amber-500/60 bg-[var(--hd-amber-soft)] p-3 text-xs text-amber-900 dark:text-amber-200">
+            <p className="font-bold">
+              No single room currently holds all items in your bag together
+            </p>
+            <p className="mt-0.5 text-[11px] opacity-90">
+              Adjust quantities or clear conflicting items so one seller room can
+              fulfill your bag in a single order.
+            </p>
           </section>
         )}
 
@@ -1104,8 +1195,8 @@ export function BuyerApp() {
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search Maggi, Lays, Room 101, Aarav..."
-              aria-label="Search retailer listings"
+              placeholder="Search Maggi, Lays, Sting, Pen..."
+              aria-label="Search catalog products"
               className="w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-3.5 py-2.5 pr-9 text-sm font-medium text-[var(--hd-text)] placeholder:text-[var(--hd-text-secondary)] outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
             />
             {searchQuery && (
@@ -1147,69 +1238,81 @@ export function BuyerApp() {
           </div>
         </section>
 
-        {/* Individual Retailer Listings Grid */}
-        {filteredListings.length === 0 ? (
+        {/* Anonymous Hostel Product Grid (Zero Seller Room / Name Pre-Order) */}
+        {filteredProducts.length === 0 ? (
           <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-6 text-center text-xs text-[var(--hd-text-secondary)]">
             <p className="font-bold text-[var(--hd-text)]">
-              No matching retailer listings found
+              No matching items found
             </p>
             <p className="mt-1">
-              {bagRetailerRoom && !showAllSellersWhileInBag
-                ? `Room ${bagRetailerRoom} has no more matching items. Click "Browse All Sellers" to explore other rooms.`
-                : 'Try clearing your search or switching back to "All".'}
+              Try clearing your search or switching back to &ldquo;All&rdquo;.
             </p>
           </section>
         ) : (
           <section className="grid grid-cols-2 gap-3">
-            {filteredListings.map((listing) => {
-              const inBag = bag[listing.listing_id] ?? 0;
-              const available = listing.quantity > 0 && !listing.is_busy;
+            {filteredProducts.map((product) => {
+              const inBag = bag[product.id] ?? 0;
+              const matchedMeta = matchedBagMetaMap.get(product.id);
+              const displayPrice = matchedMeta?.price_inr ?? product.price_inr;
+              const maxAllowed =
+                matchedMeta?.max_quantity ?? product.max_single_room_quantity;
+              const available = product.max_single_room_quantity > 0;
               const canIncrement =
-                available &&
-                !isOrderingLocked &&
-                inBag < listing.quantity;
+                available && !isOrderingLocked && inBag < maxAllowed;
 
               return (
                 <article
-                  key={listing.listing_id}
+                  key={product.id}
                   className={`flex flex-col justify-between rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-3 shadow-xs transition ${
-                    listing.is_busy ? 'opacity-70' : ''
+                    !available ? 'opacity-70' : ''
                   }`}
                 >
                   <div>
                     <ProductTile
-                      name={listing.name}
-                      category={listing.category}
-                      iconKey={listing.icon_key}
-                      imageUrl={listing.image_url}
+                      name={product.name}
+                      category={product.category}
+                      iconKey={product.icon_key}
+                      imageUrl={product.image_url}
                       size="lg"
                     />
 
                     <div className="mt-2.5">
                       <div className="flex flex-wrap items-center gap-1">
-                        <span className="rounded-md bg-[var(--hd-surface-muted)] px-1.5 py-0.5 text-[10px] font-extrabold text-[var(--hd-text)]">
-                          Room {listing.retailer_room} • {listing.seller_name}
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-extrabold ${
+                            available
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-cyan-500/20 dark:text-cyan-300'
+                              : 'bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
+                          }`}
+                        >
+                          {available
+                            ? 'Available in Hostel'
+                            : product.is_busy_only
+                              ? 'Seller Busy'
+                              : 'Out of Stock'}
                         </span>
-                        {listing.offers_delivery && (
+                        {available && product.delivery_available && (
                           <span className="rounded-md bg-[#F8CB46]/30 px-1.5 py-0.5 text-[10px] font-bold">
                             Delivery
                           </span>
                         )}
                       </div>
                       <h3 className="mt-1 line-clamp-2 min-h-[2.25rem] text-sm font-bold leading-snug">
-                        {listing.name}
+                        {product.name}
                       </h3>
                       <p className="mt-0.5 text-[11px] font-medium text-[var(--hd-text-secondary)]">
-                        {listing.is_busy
-                          ? 'Seller busy on active order'
-                          : `${listing.quantity} in stock`}
+                        {available
+                          ? `Max ${maxAllowed} per order`
+                          : product.is_busy_only
+                            ? 'All stocked rooms busy'
+                            : 'Currently out of stock'}
                       </p>
                     </div>
                   </div>
 
                   <div className="mt-3 flex items-center justify-between gap-1.5">
                     <span className="text-base font-black">
-                      ₹{listing.price_inr}
+                      ₹{displayPrice}
                     </span>
 
                     {inBag > 0 ? (
@@ -1217,8 +1320,8 @@ export function BuyerApp() {
                         <button
                           type="button"
                           disabled={isOrderingLocked}
-                          onClick={() => updateBagQty(listing, -1)}
-                          aria-label={`Decrease ${listing.name}`}
+                          onClick={() => updateBagQty(product.id, -1, maxAllowed)}
+                          aria-label={`Decrease ${product.name}`}
                           className="flex h-7 w-7 items-center justify-center rounded-lg text-sm font-black hover:bg-black/10 disabled:opacity-50"
                         >
                           −
@@ -1229,8 +1332,8 @@ export function BuyerApp() {
                         <button
                           type="button"
                           disabled={!canIncrement}
-                          onClick={() => updateBagQty(listing, 1)}
-                          aria-label={`Increase ${listing.name}`}
+                          onClick={() => updateBagQty(product.id, 1, maxAllowed)}
+                          aria-label={`Increase ${product.name}`}
                           className="flex h-7 w-7 items-center justify-center rounded-lg text-sm font-black hover:bg-black/10 disabled:opacity-40"
                         >
                           +
@@ -1240,16 +1343,18 @@ export function BuyerApp() {
                       <button
                         type="button"
                         disabled={!available || isOrderingLocked}
-                        onClick={() => updateBagQty(listing, 1)}
+                        onClick={() => updateBagQty(product.id, 1, maxAllowed)}
                         className="rounded-xl border border-[#0C831F] bg-[#0C831F]/10 px-3 py-1.5 text-xs font-extrabold text-[#0C831F] transition active:scale-95 disabled:border-[var(--hd-border)] disabled:bg-[var(--hd-surface-muted)] disabled:text-[var(--hd-text-secondary)] dark:border-[#06B6D4] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4] dark:disabled:border-[var(--hd-border)] dark:disabled:bg-[var(--hd-surface-muted)] dark:disabled:text-[var(--hd-text-secondary)]"
                       >
-                        {listing.is_busy
+                        {product.is_busy_only
                           ? 'Busy'
-                          : !isBuyerAuthenticated
-                            ? 'Verify'
-                            : activeOrder
-                              ? 'Locked'
-                              : '+ ADD'}
+                          : !available
+                            ? 'Out'
+                            : !isBuyerAuthenticated
+                              ? 'Verify'
+                              : activeOrder
+                                ? 'Locked'
+                                : '+ ADD'}
                       </button>
                     )}
                   </div>
@@ -1273,7 +1378,11 @@ export function BuyerApp() {
                 >
                   <div className="min-w-0">
                     <p className="truncate font-bold">
-                      Room {v.order.retailer_room} • ₹{v.order.total_payable_inr}
+                      {v.order.status === 'pending_acceptance' ||
+                      !v.order.retailer_room
+                        ? 'Pending Seller Confirmation'
+                        : `Room ${v.order.retailer_room}`}{' '}
+                      • ₹{v.order.total_payable_inr}
                     </p>
                     <p className="text-[11px] text-[var(--hd-text-secondary)]">
                       {formatISTDateTime(v.order.created_at)}
@@ -1309,209 +1418,40 @@ export function BuyerApp() {
         </footer>
       </main>
 
-      {/* Sticky Bag Checkout Bar (when no active order) */}
-      {bagCount > 0 && !activeOrder && !showConfirm && !isConsumerFrozen && !isConsumerBlocked && (
-        <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--hd-border)] bg-[var(--hd-surface)]/95 p-3 backdrop-blur-md">
-          <div className="mx-auto flex max-w-2xl items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-semibold text-[var(--hd-text-secondary)]">
-                Room {bagRetailerRoom} • {bagCount} item{bagCount > 1 ? 's' : ''} •{' '}
-                {deliveryType === 'delivery'
-                  ? 'Room Delivery (+₹5)'
-                  : 'Self-Pickup (₹0)'}
-              </p>
-              <p className="text-base font-black">Total ₹{totalPayable}</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowConfirm(true)}
-              className="rounded-xl bg-[#0C831F] px-5 py-2.5 text-sm font-extrabold text-white shadow-sm transition active:scale-95 dark:bg-[#06B6D4] dark:text-[#0B1120]"
-            >
-              Checkout →
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Swiggy-Style Cart Swap Modal */}
-      <dialog
-        ref={swapDialogRef}
-        aria-labelledby="cart-swap-title"
-        onCancel={(e) => {
-          e.preventDefault();
-          setPendingSwapListing(null);
-        }}
-        className="m-auto w-full max-w-sm rounded-3xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-5 text-[var(--hd-text)] shadow-2xl"
-      >
-        {pendingSwapListing && (
-          <div>
-            <h1 id="cart-swap-title" className="text-lg font-black">
-              Replace items in your bag?
-            </h1>
-            <p className="mt-2 text-xs leading-relaxed text-[var(--hd-text-secondary)]">
-              Your bag currently contains items from{' '}
-              <strong>
-                Room {bagRetailerRoom} ({bagSellerName})
-              </strong>
-              . Do you want to clear your current bag and add{' '}
-              <strong>{pendingSwapListing.name}</strong> (₹
-              {pendingSwapListing.price_inr}) from{' '}
-              <strong>
-                Room {pendingSwapListing.retailer_room} (
-                {pendingSwapListing.seller_name})
-              </strong>
-              ?
-            </p>
-            <div className="mt-4 grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                autoFocus
-                onClick={() => setPendingSwapListing(null)}
-                className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-3 py-2.5 text-xs font-extrabold text-[var(--hd-text)]"
-              >
-                No, Keep Bag
-              </button>
-              <button
-                type="button"
-                onClick={confirmCartSwap}
-                className="rounded-xl bg-[#0C831F] px-3 py-2.5 text-xs font-extrabold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
-              >
-                Yes, Swap Bag
-              </button>
-            </div>
-          </div>
-        )}
-      </dialog>
-
-      {/* Confirm Order / Purchase Modal */}
-      <dialog
-        ref={confirmDialogRef}
-        aria-labelledby="confirm-sheet-title"
-        onCancel={(e) => {
-          e.preventDefault();
-          setShowConfirm(false);
-        }}
-        className="m-auto w-full max-w-md rounded-3xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-5 text-[var(--hd-text)] shadow-2xl"
-      >
-        {bagItems.length > 0 && (
-          <div>
-            <div className="flex items-center justify-between">
-              <h1 id="confirm-sheet-title" className="text-lg font-black">
-                Confirm Order • Room {bagRetailerRoom}
-              </h1>
-              <button
-                type="button"
-                onClick={() => setShowConfirm(false)}
-                className="rounded-lg px-2.5 py-1 text-xs font-bold text-[var(--hd-text-secondary)] hover:bg-[var(--hd-surface-muted)]"
-              >
-                Close
-              </button>
-            </div>
-
-            <ul className="mt-3 max-h-44 divide-y divide-[var(--hd-border)] overflow-y-auto text-sm">
-              {bagItems.map(({ listing, quantity }) => (
-                <li
-                  key={listing.listing_id}
-                  className="flex items-center justify-between py-2"
-                >
-                  <span className="font-medium">
-                    {listing.name}{' '}
-                    <span className="text-xs text-[var(--hd-text-secondary)]">
-                      × {quantity}
-                    </span>
-                  </span>
-                  <span className="font-bold">
-                    ₹{listing.price_inr * quantity}
-                  </span>
-                </li>
-              ))}
-            </ul>
-
-            {/* Follow-up suggestions strictly from the same retailer */}
-            {sameSellerSuggestions.length > 0 && (
-              <div className="mt-3 border-t border-[var(--hd-border)] pt-2.5">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--hd-text-secondary)]">
-                  More from Room {bagRetailerRoom} ({bagSellerName})
-                </p>
-                <div className="no-scrollbar mt-2 flex gap-2 overflow-x-auto pb-1">
-                  {sameSellerSuggestions.slice(0, 6).map((s) => (
-                    <button
-                      key={s.listing_id}
-                      type="button"
-                      onClick={() => updateBagQty(s, 1)}
-                      className="flex shrink-0 items-center gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-2.5 py-1.5 text-left text-xs transition hover:border-[#0C831F] dark:hover:border-[#06B6D4]"
-                    >
-                      <span className="font-bold">{s.name}</span>
-                      <span className="font-black text-[#0C831F] dark:text-[#06B6D4]">
-                        +₹{s.price_inr}
-                      </span>
-                    </button>
-                  ))}
+      {/* Simple Sticky Bottom Cart Bar (No pre-order bill modal or seller details) */}
+      {bagCount > 0 &&
+        !activeOrder &&
+        !isConsumerFrozen &&
+        !isConsumerBlocked && (
+          <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--hd-border)] bg-[var(--hd-surface)]/95 px-3.5 py-3 backdrop-blur-md">
+            <div className="mx-auto max-w-2xl">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold text-[var(--hd-text-secondary)]">
+                    {bagCount} item{bagCount > 1 ? 's' : ''} •{' '}
+                    {deliveryType === 'delivery'
+                      ? 'Room Delivery (+₹5)'
+                      : 'Self-Pickup (₹0)'}
+                  </p>
+                  <p className="text-base font-black">Total ₹{totalPayable}</p>
                 </div>
-              </div>
-            )}
-
-            <div className="mt-3 space-y-1.5 border-t border-[var(--hd-border)] pt-3 text-xs">
-              <div className="flex justify-between text-[var(--hd-text-secondary)]">
-                <span>Items Subtotal</span>
-                <span>₹{subtotal}</span>
-              </div>
-              <div className="flex justify-between text-[var(--hd-text-secondary)]">
-                <span>
-                  {deliveryType === 'delivery'
-                    ? `Room Delivery (Room ${savedRoom.trim() || '?'})`
-                    : 'Self-Pickup'}
-                </span>
-                <span>{deliveryFee === 0 ? '₹0' : `+₹${deliveryFee}`}</span>
-              </div>
-              <div className="flex justify-between pt-1 text-base font-black text-[var(--hd-text)]">
-                <span>Total Payable</span>
-                <span>₹{totalPayable}</span>
-              </div>
-            </div>
-
-            {deliveryType === 'delivery' && (
-              <div className="mt-3">
-                <label
-                  htmlFor="confirm-room-input"
-                  className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
+                <button
+                  type="button"
+                  disabled={busy || isOrderingLocked}
+                  onClick={handlePlaceOrder}
+                  className="rounded-xl bg-[#0C831F] px-5 py-2.5 text-sm font-extrabold text-white shadow-sm transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                 >
-                  Delivery Room Number (saved in localStorage only)
-                </label>
-                <input
-                  id="confirm-room-input"
-                  type="text"
-                  placeholder="Enter your room e.g. 505"
-                  value={savedRoom}
-                  onChange={(e) => handleRoomChange(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-                />
+                  {busy ? 'Placing Order...' : 'Place Order'}
+                </button>
               </div>
-            )}
-
-            <div className="mt-3 rounded-xl border border-amber-400/60 bg-[var(--hd-amber-soft)] p-3 text-xs text-amber-900 dark:text-amber-200">
-              <strong>Seller Approval Required:</strong> Clicking Purchase sends
-              a buy request to Room {bagRetailerRoom}. Cancelling after the seller
-              accepts resets your streak to 0 and adds 1 strike.
+              <p className="mt-1.5 text-[11px] text-[var(--hd-text-secondary)]">
+                Cancelling after room reveal resets your streak to 0.
+              </p>
             </div>
-
-            <button
-              type="button"
-              disabled={
-                busy ||
-                isOrderingLocked ||
-                (deliveryType === 'delivery' && !savedRoom.trim())
-              }
-              onClick={handlePlaceOrder}
-              className="mt-4 w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white shadow-sm transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
-            >
-              {busy ? 'Sending Buy Request...' : `Purchase • ₹${totalPayable}`}
-            </button>
           </div>
         )}
-      </dialog>
 
-      {/* Pinned Bottom Active / Pending Order Strip */}
+      {/* Pinned Bottom Pending / Active Order Strip */}
       {activeOrder && (
         <section
           aria-label="Active order status"
@@ -1546,13 +1486,14 @@ export function BuyerApp() {
                   </p>
                 </div>
                 <p className="truncate text-base font-black">
-                  Seller Room {activeOrder.order.retailer_room} (
-                  {activeOrder.retailer_name})
+                  {isPendingAcceptance
+                    ? 'Matching Seller — Approval Pending'
+                    : `Seller Room ${activeOrder.order.retailer_room} (${activeOrder.retailer_name})`}
                 </p>
               </div>
 
               <div className="flex items-center gap-2">
-                {!isPendingAcceptance && activeOrder.secret_letter ? (
+                {isOrderActiveConfirmed && activeOrder.secret_letter ? (
                   <div className="rounded-xl bg-[#F8CB46] px-3 py-1 text-center text-[#1C1C1C] dark:bg-[#06B6D4] dark:text-[#0B1120]">
                     <p className="text-[9px] font-extrabold uppercase tracking-wider">
                       Code
@@ -1580,47 +1521,77 @@ export function BuyerApp() {
               <div className="mt-2.5 space-y-2.5">
                 {isPendingAcceptance ? (
                   <div className="rounded-xl border border-amber-400/50 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
-                    Waiting for Room {activeOrder.order.retailer_room} to accept
-                    your request (₹{activeOrder.order.total_payable_inr}). Handover
-                    code and UPI details unlock once accepted.
+                    Waiting for an eligible seller to accept your request (Total
+                    ₹{activeOrder.order.total_payable_inr}). Seller room, UPI ID,
+                    full receipt, and handover code are revealed only once
+                    confirmed.
                   </div>
                 ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--hd-surface-muted)] px-3 py-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[var(--hd-text-secondary)]">UPI:</span>
-                      <code className="font-mono font-bold">
-                        {activeOrder.retailer_upi_id}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => copyUpi(activeOrder.retailer_upi_id)}
-                        className="rounded-md border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2 py-0.5 text-[11px] font-bold"
-                      >
-                        {copiedUpi ? 'Copied' : 'Copy'}
-                      </button>
+                  <>
+                    {/* Revealed UPI & Total */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--hd-surface-muted)] px-3 py-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[var(--hd-text-secondary)]">
+                          UPI:
+                        </span>
+                        <code className="font-mono font-bold">
+                          {activeOrder.retailer_upi_id}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => copyUpi(activeOrder.retailer_upi_id)}
+                          className="rounded-md border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2 py-0.5 text-[11px] font-bold"
+                        >
+                          {copiedUpi ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <span className="font-black">
+                        Pay ₹{activeOrder.order.total_payable_inr}
+                      </span>
                     </div>
-                    <span className="font-black">
-                      Pay ₹{activeOrder.order.total_payable_inr}
-                    </span>
-                  </div>
-                )}
 
-                {/* Itemized List */}
-                <ul className="max-h-24 space-y-1 overflow-y-auto text-xs">
-                  {activeOrder.items.map((item) => (
-                    <li
-                      key={item.id}
-                      className="flex items-center justify-between text-[var(--hd-text-secondary)]"
-                    >
-                      <span>
-                        {item.product_name} × {item.quantity}
-                      </span>
-                      <span className="font-semibold text-[var(--hd-text)]">
-                        ₹{item.line_total_inr}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+                    {/* Revealed Full Receipt / Bill */}
+                    <div className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/50 px-3 py-2 text-xs">
+                      <ul className="max-h-24 space-y-1 overflow-y-auto">
+                        {activeOrder.items.map((item) => (
+                          <li
+                            key={item.id}
+                            className="flex items-center justify-between text-[var(--hd-text-secondary)]"
+                          >
+                            <span>
+                              {item.product_name} × {item.quantity}
+                            </span>
+                            <span className="font-semibold text-[var(--hd-text)]">
+                              ₹{item.line_total_inr}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="mt-1.5 space-y-0.5 border-t border-[var(--hd-border)] pt-1.5 text-[11px] text-[var(--hd-text-secondary)]">
+                        <div className="flex justify-between">
+                          <span>Items Subtotal</span>
+                          <span>₹{activeOrder.order.subtotal_inr}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>
+                            {activeOrder.order.delivery_type === 'delivery'
+                              ? `Room Delivery (Room ${activeOrder.order.consumer_room})`
+                              : 'Self-Pickup'}
+                          </span>
+                          <span>
+                            {activeOrder.order.delivery_fee_inr === 0
+                              ? '₹0'
+                              : `+₹${activeOrder.order.delivery_fee_inr}`}
+                          </span>
+                        </div>
+                        <div className="flex justify-between font-black text-[var(--hd-text)]">
+                          <span>Total Payable</span>
+                          <span>₹{activeOrder.order.total_payable_inr}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
 
                 {/* Actions */}
                 <div className="flex flex-wrap gap-2">
@@ -1656,7 +1627,7 @@ export function BuyerApp() {
                   </button>
                 </div>
 
-                {!isPendingAcceptance &&
+                {isOrderActiveConfirmed &&
                   (!canMarkReceived || !canReportNotResponding) && (
                     <p className="text-[11px] text-[var(--hd-text-secondary)]">
                       {!canMarkReceived

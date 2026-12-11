@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
 import { getAuthenticatedBuyerFromRequest } from '@/lib/server/retailer-auth';
+import { sanitizeBuyerOrderViewForClient } from '@/lib/server/blind-seller';
 
 export async function GET(req: NextRequest) {
   try {
@@ -26,6 +27,10 @@ export async function GET(req: NextRequest) {
     );
     return NextResponse.json({
       ...data,
+      active_order: sanitizeBuyerOrderViewForClient(data.active_order),
+      recent_orders: data.recent_orders
+        .map((v) => sanitizeBuyerOrderViewForClient(v))
+        .filter((v): v is NonNullable<typeof v> => v !== null),
       authenticated: isVerified,
       server_time: new Date().toISOString(),
     });

@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { EngineError } from '@/lib/engine';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
 import { getAuthenticatedBuyerFromRequest } from '@/lib/server/retailer-auth';
+import {
+  decryptCandidateRoom,
+  sanitizeBuyerOrderViewForClient,
+} from '@/lib/server/blind-seller';
 
 export async function POST(req: NextRequest) {
   try {
@@ -22,15 +27,52 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const orderView = await engine.placeOrder({
-      device_id: deviceId,
-      items: body.items,
-      delivery_type: body.delivery_type,
-      consumer_room: body.consumer_room ?? null,
-      target_retailer_room: body.target_retailer_room ?? null,
-    });
+    const explicitTarget =
+      typeof body.target_retailer_room === 'string' &&
+      body.target_retailer_room.trim()
+        ? body.target_retailer_room.trim()
+        : null;
+    const candidateRoom = explicitTarget
+      ? null
+      : decryptCandidateRoom(
+          typeof body.candidate_token === 'string' ? body.candidate_token : null
+        );
+
+    let orderView;
+    try {
+      orderView = await engine.placeOrder({
+        device_id: deviceId,
+        items: body.items,
+        delivery_type: body.delivery_type,
+        consumer_room: body.consumer_room ?? null,
+        target_retailer_room: explicitTarget ?? candidateRoom,
+      });
+    } catch (err) {
+      // If a silent candidate seller went busy/out-of-stock right before checkout,
+      // fall back to automatic routing across all eligible sellers for the same bag.
+      if (
+        !explicitTarget &&
+        candidateRoom &&
+        err instanceof EngineError &&
+        err.code === 'NO_ELIGIBLE_RETAILER'
+      ) {
+        orderView = await engine.placeOrder({
+          device_id: deviceId,
+          items: body.items,
+          delivery_type: body.delivery_type,
+          consumer_room: body.consumer_room ?? null,
+          target_retailer_room: null,
+        });
+      } else {
+        throw err;
+      }
+    }
+
     return NextResponse.json(
-      { order_view: orderView, server_time: new Date().toISOString() },
+      {
+        order_view: sanitizeBuyerOrderViewForClient(orderView),
+        server_time: new Date().toISOString(),
+      },
       { status: 201 }
     );
   } catch (err) {

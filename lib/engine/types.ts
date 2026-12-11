@@ -158,6 +158,41 @@ export interface StorefrontListing {
   created_by_room: string | null;
 }
 
+export interface BlindStorefrontProduct {
+  id: string;
+  name: string;
+  category: ProductCategory;
+  price_inr: number;
+  image_url: string;
+  icon_key: string;
+  available_in_eligible_rooms: number;
+  max_single_room_quantity: number;
+  delivery_available: boolean;
+  is_busy_only: boolean;
+}
+
+export interface SameSellerBundleItem {
+  product_id: string;
+  name: string;
+  category: ProductCategory;
+  price_inr: number;
+  image_url: string;
+  icon_key: string;
+  max_quantity: number;
+}
+
+export interface BlindBundleMatchResult {
+  matched: boolean;
+  candidate_token: string | null;
+  delivery_supported: boolean;
+  bag_items: Array<{
+    product_id: string;
+    price_inr: number;
+    max_quantity: number;
+  }>;
+  same_seller_items: SameSellerBundleItem[];
+}
+
 export interface RoutingBlockingItem {
   product_id: string;
   product_name: string;
