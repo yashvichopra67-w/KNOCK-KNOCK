@@ -385,7 +385,7 @@ export function AdminApp({
             {/* Top Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h1 className="text-xl font-black">HostelDrop Admin Console</h1>
+                <h1 className="text-xl font-black">KNOCK-KNOCK Admin Console</h1>
                 <p className="text-xs text-[var(--hd-text-secondary)]">
                   All timestamps shown in Asia/Kolkata (IST)
                 </p>
@@ -1475,7 +1475,7 @@ export function AdminApp({
                             Late-Night Navy &amp; Neon Cyan
                           </option>
                           <option value="pop">
-                            HostelDrop Brand Yellow &amp; Green
+                            KNOCK-KNOCK Brand Yellow &amp; Green
                           </option>
                           <option value="minimal">Clean Studio Minimal</option>
                         </select>

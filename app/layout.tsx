@@ -3,14 +3,14 @@ import { ThemeProvider } from '@/components/ThemeProvider';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'HostelDrop — Room-to-Room Quick Commerce',
+  title: 'KNOCK-KNOCK — Room-to-Room Quick Commerce',
   description:
     'Mobile-first hostel room-to-room quick-commerce for instant late-night snacks, drinks, noodles & stationery.',
-  applicationName: 'HostelDrop',
+  applicationName: 'KNOCK-KNOCK',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'default',
-    title: 'HostelDrop',
+    title: 'KNOCK-KNOCK',
   },
   icons: {
     icon: [

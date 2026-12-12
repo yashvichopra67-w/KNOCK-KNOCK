@@ -29,9 +29,9 @@ export function Masthead({
             className="flex items-center gap-2 text-lg font-extrabold tracking-tight"
           >
             <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#1C1C1C] text-xs font-black text-[#F8CB46] dark:bg-[#06B6D4] dark:text-[#0B1120]">
-              HD
+              KK
             </span>
-            <span className="truncate">HostelDrop</span>
+            <span className="truncate">KNOCK-KNOCK</span>
           </Link>
 
           {activeVariant === 'consumer' && onlineSellersCount !== undefined && (

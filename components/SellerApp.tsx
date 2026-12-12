@@ -1711,7 +1711,7 @@ export function SellerApp() {
             </div>
             <p className="mt-2 text-xs leading-relaxed text-red-800/90 dark:text-red-200/90">
               {retailer.blocked_reason ||
-                'Your retailer account has been blocked by Admin. Contact HostelDrop Admin to review.'}
+                'Your retailer account has been blocked by Admin. Contact KNOCK-KNOCK Admin to review.'}
             </p>
           </section>
         ) : retailer?.is_frozen ? (

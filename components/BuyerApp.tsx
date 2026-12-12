@@ -893,7 +893,7 @@ export function BuyerApp() {
             </h1>
             <p className="mt-1 text-xs leading-relaxed text-red-800/90 dark:text-red-200/90">
               {consumer?.blocked_reason ||
-                'Your buyer account has been blocked by the HostelDrop Admin.'}
+                'Your buyer account has been blocked by the KNOCK-KNOCK Admin.'}
             </p>
           </section>
         )}
@@ -1347,9 +1347,15 @@ export function BuyerApp() {
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
+<<<<<<< HEAD
               placeholder="Search Maggi, Lays, Sting, Pen..."
               aria-label="Search catalog products"
               className="w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-3.5 py-2.5 pr-9 text-sm font-medium text-[var(--hd-text)] placeholder:text-[var(--hd-text-secondary)] outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+=======
+              placeholder="Search Maggi, Lays, Room 101, Aarav..."
+              aria-label="Search retailer listings"
+              className="w-full rounded-xl border-2 border-[#64748B] bg-[var(--hd-surface)] px-3.5 py-2.5 pr-9 text-sm font-medium text-[var(--hd-text)] placeholder:text-[var(--hd-text-secondary)] shadow-xs outline-none transition-colors focus:border-[#0C831F] focus:ring-2 focus:ring-[#0C831F]/25 dark:border-[#94A3B8] dark:focus:border-[#22C55E] dark:focus:ring-[#22C55E]/25"
+>>>>>>> c7fe0fb (update otp route, layout, manifest, app components)
             />
             {searchQuery && (
               <button
@@ -1552,7 +1558,7 @@ export function BuyerApp() {
         {/* Subtle Footer */}
         <footer className="mt-4 border-t border-[var(--hd-border)] pt-4 text-center text-xs text-[var(--hd-text-secondary)]">
           <p>
-            HostelDrop • Room-to-room hostel quick-commerce •{' '}
+            KNOCK-KNOCK • Room-to-room hostel quick-commerce •{' '}
             <Link
               href="/retailer"
               className="font-semibold underline underline-offset-2 hover:text-[var(--hd-text)]"
