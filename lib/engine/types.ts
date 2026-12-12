@@ -225,6 +225,7 @@ export interface BuyerOrderView extends OrderWithItems {
   secret_letter: SecretLetter | null;
   retailer_name: string;
   retailer_upi_id: string;
+  retailer_phone?: string | null;
 }
 
 export interface SellerOrderView extends OrderWithItems {

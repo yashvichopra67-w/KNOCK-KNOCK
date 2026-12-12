@@ -27,6 +27,7 @@ import { formatCountdown, formatISTDateTime } from '@/lib/format';
 import { Masthead } from './Masthead';
 import { ProductTile } from './ProductTile';
 import { SpinWheelModal } from './SpinWheelModal';
+import { WhatsAppHandoffModal } from './WhatsAppHandoffModal';
 
 const DEVICE_STORAGE_KEY = 'hosteldrop_device_id';
 const ROOM_STORAGE_KEY = 'hosteldrop_saved_room';
@@ -89,6 +90,7 @@ export function BuyerApp() {
   });
   const [spinClaims, setSpinClaims] = useState<SpinRewardClaim[]>([]);
   const [spinModalOpen, setSpinModalOpen] = useState(false);
+  const [whatsAppModalOpen, setWhatsAppModalOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [category, setCategory] = useState<'all' | ProductCategory>('all');
@@ -116,6 +118,7 @@ export function BuyerApp() {
   const otpRoomInputRef = useRef<HTMLInputElement | null>(null);
   const candidateTokenRef = useRef<string | null>(null);
   const bundleReqSeqRef = useRef(0);
+  const autoOpenedWhatsAppIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     candidateTokenRef.current = candidateToken;
@@ -170,15 +173,26 @@ export function BuyerApp() {
         );
         setSavedRoom(buyerJson.consumer.room_number);
       }
+      const nextActiveOrder: BuyerOrderView | null =
+        buyerJson.active_order ?? null;
       setIsBuyerAuthenticated(Boolean(buyerJson.authenticated));
       setConsumer(buyerJson.consumer ?? null);
-      setActiveOrder(buyerJson.active_order ?? null);
+      setActiveOrder(nextActiveOrder);
       setRecentOrders(buyerJson.recent_orders ?? []);
       setRewardClaims(buyerJson.reward_claims ?? []);
       if (buyerJson.spin_settings) {
         setSpinSettings(buyerJson.spin_settings);
       }
       setSpinClaims(buyerJson.spin_claims ?? []);
+      if (
+        nextActiveOrder &&
+        nextActiveOrder.order.status === 'active' &&
+        nextActiveOrder.order.delivery_type === 'delivery' &&
+        !autoOpenedWhatsAppIdsRef.current.has(nextActiveOrder.order.id)
+      ) {
+        autoOpenedWhatsAppIdsRef.current.add(nextActiveOrder.order.id);
+        setWhatsAppModalOpen(true);
+      }
     }
     setLoaded(true);
   }, []);
@@ -562,11 +576,14 @@ export function BuyerApp() {
       setSyncedBundle(null);
       setStripExpanded(true);
       const isNowActive = json.order_view?.order?.status === 'active';
+      const isDeliveryOrder = json.order_view?.order?.delivery_type === 'delivery';
       setBanner({
         type: isNowActive ? 'success' : 'info',
         text: isNowActive
-          ? `Order confirmed in Room ${json.order_view.order.retailer_room}! Show letter "${json.order_view.secret_letter}" at handover.`
-          : 'Order request sent! Seller room, UPI ID, full bill & handover code will unlock as soon as the seller accepts.',
+          ? isDeliveryOrder
+            ? `Order confirmed! Seller phone ${json.order_view.retailer_phone ?? ''} revealed — open WhatsApp to coordinate delivery and show code "${json.order_view.secret_letter}" at handover.`
+            : `Order confirmed in Room ${json.order_view.order.retailer_room}! Show letter "${json.order_view.secret_letter}" at handover.`
+          : 'Order request sent! Seller details, UPI ID, full bill & handover code will unlock as soon as the seller accepts.',
       });
       await refreshData(deviceId);
     } finally {
@@ -1142,14 +1159,30 @@ export function BuyerApp() {
         {/* Active / Pending Order Locked State Notice */}
         {activeOrder && (
           <section className="rounded-2xl border border-[#F8CB46] bg-[#F8CB46]/15 p-3.5 text-xs dark:border-[#06B6D4]/50 dark:bg-[#06B6D4]/10">
-            <p className="font-bold">
-              {isPendingAcceptance
-                ? 'Order Request Pending — Waiting for an Eligible Seller to Accept'
-                : `Active Order Confirmed — Room ${activeOrder.order.retailer_room} in progress`}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-bold">
+                {isPendingAcceptance
+                  ? 'Order Request Pending — Waiting for an Eligible Seller to Accept'
+                  : activeOrder.order.delivery_type === 'delivery'
+                    ? `Active Room-to-Room Order — Seller Phone: ${activeOrder.retailer_phone || activeOrder.retailer_name}`
+                    : `Active Order Confirmed — Room ${activeOrder.order.retailer_room} in progress`}
+              </p>
+              {!isPendingAcceptance &&
+                activeOrder.order.delivery_type === 'delivery' && (
+                  <button
+                    type="button"
+                    onClick={() => setWhatsAppModalOpen(true)}
+                    className="rounded-lg bg-[#0C831F] px-3 py-1.5 text-[11px] font-extrabold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                  >
+                    Open WhatsApp Handoff
+                  </button>
+                )}
+            </div>
             <p className="mt-0.5 text-[var(--hd-text-secondary)]">
               {isPendingAcceptance
-                ? 'Seller room, UPI ID, full receipt, and handover code will appear as soon as the seller accepts.'
+                ? activeOrder.order.delivery_type === 'delivery'
+                  ? 'Seller phone number, UPI ID, full receipt, and handover code will appear as soon as the seller accepts.'
+                  : 'Seller room, UPI ID, full receipt, and handover code will appear as soon as the seller accepts.'
                 : 'You can place one order at a time. Complete or cancel your current order below before starting another bag.'}
             </p>
           </section>
@@ -1530,10 +1563,13 @@ export function BuyerApp() {
                 >
                   <div className="min-w-0">
                     <p className="truncate font-bold">
-                      {v.order.status === 'pending_acceptance' ||
-                      !v.order.retailer_room
+                      {v.order.status === 'pending_acceptance'
                         ? 'Pending Seller Confirmation'
-                        : `Room ${v.order.retailer_room}`}{' '}
+                        : v.order.delivery_type === 'delivery'
+                          ? `Room-to-Room (${v.retailer_phone || v.retailer_name || 'Seller'})`
+                          : v.order.retailer_room
+                            ? `Room ${v.order.retailer_room}`
+                            : 'Self-Pickup'}{' '}
                       • ₹{v.order.total_payable_inr}
                     </p>
                     <p className="text-[11px] text-[var(--hd-text-secondary)]">
@@ -1644,11 +1680,23 @@ export function BuyerApp() {
                 <p className="truncate text-base font-black">
                   {isPendingAcceptance
                     ? 'Matching Seller — Approval Pending'
-                    : `Seller Room ${activeOrder.order.retailer_room} (${activeOrder.retailer_name})`}
+                    : activeOrder.order.delivery_type === 'delivery'
+                      ? `${activeOrder.retailer_phone || 'Seller'} (${activeOrder.retailer_name})`
+                      : `Seller Room ${activeOrder.order.retailer_room} (${activeOrder.retailer_name})`}
                 </p>
               </div>
 
               <div className="flex items-center gap-2">
+                {isOrderActiveConfirmed &&
+                  activeOrder.order.delivery_type === 'delivery' && (
+                    <button
+                      type="button"
+                      onClick={() => setWhatsAppModalOpen(true)}
+                      className="rounded-xl bg-[#0C831F] px-2.5 py-1.5 text-[11px] font-extrabold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                    >
+                      WhatsApp
+                    </button>
+                  )}
                 {isOrderActiveConfirmed && activeOrder.secret_letter ? (
                   <div className="rounded-xl bg-[#F8CB46] px-3 py-1 text-center text-[#1C1C1C] dark:bg-[#06B6D4] dark:text-[#0B1120]">
                     <p className="text-[9px] font-extrabold uppercase tracking-wider">
@@ -1678,9 +1726,12 @@ export function BuyerApp() {
                 {isPendingAcceptance ? (
                   <div className="rounded-xl border border-amber-400/50 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
                     Waiting for an eligible seller to accept your request (Total
-                    ₹{activeOrder.order.total_payable_inr}). Seller room, UPI ID,
-                    full receipt, and handover code are revealed only once
-                    confirmed.
+                    ₹{activeOrder.order.total_payable_inr}).{' '}
+                    {activeOrder.order.delivery_type === 'delivery'
+                      ? 'Seller phone number'
+                      : 'Seller room'}
+                    , UPI ID, full receipt, and handover code are revealed only
+                    once confirmed.
                   </div>
                 ) : (
                   <>
@@ -1811,6 +1862,12 @@ export function BuyerApp() {
         rewardDescription={spinSettings.reward_description}
         onClose={() => setSpinModalOpen(false)}
         onSpinComplete={handleSpinComplete}
+      />
+
+      <WhatsAppHandoffModal
+        open={whatsAppModalOpen}
+        orderView={activeOrder}
+        onClose={() => setWhatsAppModalOpen(false)}
       />
     </div>
   );

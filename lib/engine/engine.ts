@@ -1064,6 +1064,7 @@ export class HostelDropEngine {
       secret_letter: null,
       retailer_name: chosenRetailer.seller_name,
       retailer_upi_id: '',
+      retailer_phone: null,
     };
   }
 
@@ -2351,8 +2352,9 @@ export class HostelDropEngine {
           order,
           items,
           secret_letter: isPending ? null : (secret?.letter ?? 'A'),
-          retailer_name: retailer?.seller_name ?? 'Seller',
+          retailer_name: isPending ? '' : (retailer?.seller_name ?? 'Seller'),
           retailer_upi_id: isPending ? '' : (retailer?.upi_id ?? ''),
+          retailer_phone: isPending ? null : (retailer?.phone_number ?? null),
         });
       }
 

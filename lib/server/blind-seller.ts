@@ -263,7 +263,21 @@ export function sanitizeBuyerOrderViewForClient(
       secret_letter: null,
       retailer_name: '',
       retailer_upi_id: '',
+      retailer_phone: null,
     };
   }
-  return view;
+  if (view.order.delivery_type === 'delivery') {
+    return {
+      ...view,
+      order: {
+        ...view.order,
+        retailer_room: '',
+      },
+      retailer_phone: view.retailer_phone ?? null,
+    };
+  }
+  return {
+    ...view,
+    retailer_phone: null,
+  };
 }

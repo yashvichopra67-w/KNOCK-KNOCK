@@ -1,6 +1,17 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { NextRequest } from 'next/server';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createSeededRepository, HostelDropEngine } from '@/lib/engine';
+import {
+  BUYER_COOKIE_NAME,
+  signBuyerToken,
+} from '@/lib/server/retailer-auth';
+import {
+  buildRoomDeliveryWhatsAppMessage,
+  buildRoomDeliveryWhatsAppUrl,
+  normalizeWhatsAppPhoneDigits,
+} from '@/lib/whatsapp';
 import { GET as catalogGet } from '@/app/api/catalog/route';
 import { POST as sameSellerPost } from '@/app/api/catalog/same-seller/route';
 import { POST as placeOrderPost } from '@/app/api/orders/route';
@@ -125,9 +136,10 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     const orderJson = await orderRes.json();
     const orderId = orderJson.order_view.order.id as string;
 
-    // Pre-acceptance: room, name, UPI, secret_letter must all be hidden
+    // Pre-acceptance: room, phone, name, UPI, secret_letter must all be hidden
     expect(orderJson.order_view.order.status).toBe('pending_acceptance');
     expect(orderJson.order_view.order.retailer_room).toBe('');
+    expect(orderJson.order_view.retailer_phone).toBeNull();
     expect(orderJson.order_view.retailer_name).toBe('');
     expect(orderJson.order_view.retailer_upi_id).toBe('');
     expect(orderJson.order_view.secret_letter).toBeNull();
@@ -138,11 +150,12 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     );
     const buyerPending = await buyerPendingRes.json();
     expect(buyerPending.active_order.order.retailer_room).toBe('');
+    expect(buyerPending.active_order.retailer_phone).toBeNull();
     expect(buyerPending.active_order.retailer_name).toBe('');
     expect(buyerPending.active_order.retailer_upi_id).toBe('');
     expect(buyerPending.active_order.secret_letter).toBeNull();
 
-    // Seller accepts -> order becomes active -> full details & code revealed
+    // Seller accepts -> order becomes active -> full pickup details & code revealed (room shown for Self-Pickup)
     const engine = globalThis.__hosteldropEngine!;
     await engine.acceptOrderBySeller(orderId, '101');
 
@@ -152,8 +165,95 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     const buyerActive = await buyerActiveRes.json();
     expect(buyerActive.active_order.order.status).toBe('active');
     expect(buyerActive.active_order.order.retailer_room).toBe('101');
+    expect(buyerActive.active_order.retailer_phone).toBeNull();
     expect(buyerActive.active_order.retailer_name).toBe('Aarav');
     expect(buyerActive.active_order.retailer_upi_id).toBe('aarav101@upi');
     expect(['A', 'K', 'P', 'T']).toContain(buyerActive.active_order.secret_letter);
+  });
+
+  it('reveals retailer phone (hiding room_number) on accepted Room-to-Room delivery orders and builds normalized wa.me links', async () => {
+    const engine = globalThis.__hosteldropEngine!;
+    const consumer = await engine.registerBuyerWithPhone({
+      phone_number: '9111222444',
+      room_number: '615',
+    });
+    const buyerToken = await signBuyerToken(
+      consumer.device_id,
+      '+919111222444',
+      undefined,
+      '615'
+    );
+
+    // Place a Room-to-Room delivery order matching Room 101 (offers_delivery: true, phone +919800000101)
+    const placeRes = await placeOrderPost(
+      new NextRequest('http://localhost:3000/api/orders', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: `${BUYER_COOKIE_NAME}=${buyerToken}`,
+        },
+        body: JSON.stringify({
+          delivery_type: 'delivery',
+          items: [
+            { product_id: 'maggi-2-min-masala', quantity: 1 },
+            { product_id: 'lotte-chocopie', quantity: 2 },
+          ],
+        }),
+      })
+    );
+    expect(placeRes.status).toBe(201);
+    const placedJson = await placeRes.json();
+    const orderId = placedJson.order_view.order.id as string;
+
+    // Pre-acceptance: zero retailer room or phone leaked
+    expect(placedJson.order_view.order.retailer_room).toBe('');
+    expect(placedJson.order_view.retailer_phone).toBeNull();
+    expect(placedJson.order_view.retailer_name).toBe('');
+
+    // Accept order -> Room-to-Room reveals retailer_phone instead of retailer_room
+    await engine.acceptOrderBySeller(orderId, '101');
+    const activeRes = await buyerGet(
+      new NextRequest('http://localhost:3000/api/buyer', {
+        headers: { cookie: `${BUYER_COOKIE_NAME}=${buyerToken}` },
+      })
+    );
+    expect(activeRes.status).toBe(200);
+    const activeJson = await activeRes.json();
+    const activeView = activeJson.active_order;
+
+    expect(activeView.order.status).toBe('active');
+    expect(activeView.order.delivery_type).toBe('delivery');
+    expect(activeView.order.retailer_room).toBe('');
+    expect(activeView.retailer_phone).toBe('+919800000101');
+    expect(activeView.retailer_name).toBe('Aarav');
+
+    // Phone normalization handles 10-digit, 0-prefixed, and +91 formats to digits-only 91XXXXXXXXXX
+    expect(normalizeWhatsAppPhoneDigits('9800000101')).toBe('919800000101');
+    expect(normalizeWhatsAppPhoneDigits('09800000101')).toBe('919800000101');
+    expect(normalizeWhatsAppPhoneDigits('+91 98000-00101')).toBe('919800000101');
+
+    // Pre-filled message + wa.me URL include order ID, items/quantities, delivery room, and total incl. ₹5 fee
+    const message = buildRoomDeliveryWhatsAppMessage(activeView);
+    expect(message).toContain(orderId);
+    expect(message).toContain('Maggi 2-Min Masala x 1');
+    expect(message).toContain('Lotte Chocopie x 2');
+    expect(message).toContain('Room 615');
+    expect(message).toContain(`₹${activeView.order.total_payable_inr}`);
+
+    const waUrl = buildRoomDeliveryWhatsAppUrl(activeView);
+    expect(waUrl).toBeTruthy();
+    expect(waUrl!.startsWith('https://wa.me/919800000101?text=')).toBe(true);
+    expect(decodeURIComponent(waUrl!.split('?text=')[1])).toBe(message);
+
+    // Verify 0008 migration SQL matches behavior
+    const migration0008 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0008_whatsapp_handoff_phone_reveal.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0008).toContain("'retailer_phone'");
+    expect(migration0008).toContain('SECURITY DEFINER');
   });
 });
