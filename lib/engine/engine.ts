@@ -10,12 +10,17 @@ import {
   ORDER_EXPIRY_MS,
   OTP_EXPIRY_MS,
   OTP_MAX_ATTEMPTS,
+  OTP_RESEND_COOLDOWN_MS,
   PICKUP_FEE_INR,
   RECENT_SELLER_ROOMS_LIMIT,
+  RETAILER_FREEZE_DUES_THRESHOLD_INR,
   RETAILER_HEARTBEAT_TTL_MS,
+  RETAILER_OUT_OF_STOCK_PENALTY_INR,
   REWARD_SELLER_CREDIT_INR,
+  ROOM_NOT_AVAILABLE_MESSAGE,
   SELLER_REFUSAL_FLAG_THRESHOLD,
   SELLER_REFUSAL_FLAG_WINDOW_MS,
+  SPIN_WHEEL_SLICE_COUNT,
   STREAK_REWARD_THRESHOLD,
   STRIKE_WINDOW_MS,
   WEEKLY_KHATA_CYCLE_MS,
@@ -25,12 +30,15 @@ import {
   generateOtpCode,
   hashPin,
   normalizePhoneNumber,
+  normalizeRoomNumber,
   pickRandomSecretLetter,
   verifyPin,
 } from './crypto';
 import { EngineError } from './errors';
 import type { EngineRepository, EngineStore } from './repository';
 import type {
+  AdminReassignRoomInput,
+  AdminReassignRoomResult,
   BagLineInput,
   BuyerOrderView,
   ConsumerDevice,
@@ -52,6 +60,10 @@ import type {
   SecretLetter,
   SellerOrderView,
   SellerRefusalLog,
+  SmsSenderNumber,
+  SpinRewardClaim,
+  SpinRewardSettings,
+  SpinWheelResult,
   StorefrontListing,
   Timestamp,
 } from './types';
@@ -73,6 +85,9 @@ export function isRetailerFrozen(
   nowMs: number = Date.now()
 ): boolean {
   if (retailer.is_blocked) {
+    return true;
+  }
+  if (retailer.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR) {
     return true;
   }
   if (retailer.unpaid_dues_inr <= 0) {
@@ -126,6 +141,8 @@ export interface RefusalRerouteResult {
   refused_order: Order;
   rerouted_order: BuyerOrderView | null;
   routing_diagnostics: RoutingDiagnostics | null;
+  penalty_applied_inr: number;
+  retailer?: PublicRetailerView;
 }
 
 export interface BuyerNotRespondingResult {
@@ -269,22 +286,61 @@ export class HostelDropEngine {
     );
   }
 
+  private async assertRoomAvailableForPhone(
+    store: EngineStore,
+    roomNumber: string,
+    phoneNumber: string | null
+  ): Promise<void> {
+    const existingRetailer = await store.getRetailerByRoom(roomNumber);
+    if (
+      existingRetailer &&
+      (!phoneNumber ||
+        !existingRetailer.phone_number ||
+        existingRetailer.phone_number !== phoneNumber)
+    ) {
+      throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+    }
+    const existingConsumer = await store.getConsumerByRoom(roomNumber);
+    if (
+      existingConsumer &&
+      (!phoneNumber ||
+        !existingConsumer.phone_number ||
+        existingConsumer.phone_number !== phoneNumber)
+    ) {
+      throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+    }
+  }
+
   async requestPhoneOtp(
     role: 'buyer' | 'retailer',
-    rawPhone: string
+    rawPhone: string,
+    options?: {
+      room_number?: string;
+      mode?: 'signin' | 'register';
+    }
   ): Promise<{
     challenge_id: string;
     phone_number: string;
+    room_number: string | null;
+    sender_number: string | null;
     expires_at: Timestamp;
+    resend_available_at: Timestamp;
     otp: string;
   }> {
     const phoneNumber = normalizePhoneNumber(rawPhone);
+    const roomNumber = options?.room_number?.trim()
+      ? normalizeRoomNumber(options.room_number)
+      : null;
+    const mode = options?.mode ?? 'signin';
     const nowMs = this.nowMs();
     const otp = generateOtpCode();
+
+    let senderNumber: string | null = null;
     const challenge: PhoneOtpChallenge = {
       id: generateId('otp'),
       role,
       phone_number: phoneNumber,
+      room_number: roomNumber,
       otp_hash: hashPin(otp, 6),
       attempts: 0,
       expires_at: toIso(nowMs + OTP_EXPIRY_MS),
@@ -293,13 +349,83 @@ export class HostelDropEngine {
     };
 
     await this.repository.runInTransaction(async (store) => {
+      const latest = await store.getLatestOtpChallenge(role, phoneNumber);
+      if (latest) {
+        const elapsedMs = nowMs - toMs(latest.created_at);
+        if (elapsedMs < OTP_RESEND_COOLDOWN_MS) {
+          const remainingSec = Math.max(
+            1,
+            Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsedMs) / 1000)
+          );
+          throw new EngineError(
+            'RATE_LIMITED',
+            `Please wait ${remainingSec}s before requesting another OTP.`,
+            { retryAfterSeconds: remainingSec }
+          );
+        }
+      }
+
+      if (role === 'retailer' && mode === 'register') {
+        if (roomNumber) {
+          await this.assertRoomAvailableForPhone(store, roomNumber, null);
+        }
+        const existingPhoneRetailer = await store.getRetailerByPhone(phoneNumber);
+        if (existingPhoneRetailer) {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Phone number ${phoneNumber} is already registered to Room ${existingPhoneRetailer.room_number}.`
+          );
+        }
+      } else if (role === 'retailer' && mode === 'signin' && roomNumber) {
+        const existingRetailer = await store.getRetailerByRoom(roomNumber);
+        if (!existingRetailer) {
+          const existingConsumer = await store.getConsumerByRoom(roomNumber);
+          if (
+            existingConsumer &&
+            existingConsumer.phone_number !== phoneNumber
+          ) {
+            throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+          }
+          throw new EngineError(
+            'RETAILER_NOT_FOUND',
+            `Room ${roomNumber} is not registered yet. Use Create Seller Account.`
+          );
+        }
+        if (
+          existingRetailer.phone_number &&
+          existingRetailer.phone_number !== phoneNumber
+        ) {
+          throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+        }
+      } else if (role === 'buyer' && roomNumber) {
+        await this.assertRoomAvailableForPhone(store, roomNumber, phoneNumber);
+        const existingPhoneBuyer = await store.getConsumerByPhone(phoneNumber);
+        if (
+          existingPhoneBuyer?.room_number &&
+          existingPhoneBuyer.room_number.trim().toLowerCase() !==
+            roomNumber.trim().toLowerCase()
+        ) {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Wrong room number — your account is already registered to Room ${existingPhoneBuyer.room_number}. Please coordinate with Admin (customer service) to change rooms.`
+          );
+        }
+      }
+
+      const senders = await store.listSmsSenderNumbers();
+      const activeSender = senders.find((s) => s.is_active) ?? senders[0] ?? null;
+      senderNumber = activeSender?.phone_number ?? null;
+
       await store.createOtpChallenge(challenge);
     });
 
     return {
       challenge_id: challenge.id,
       phone_number: phoneNumber,
+      room_number: roomNumber,
+      sender_number: senderNumber,
       expires_at: challenge.expires_at,
+      resend_available_at: toIso(nowMs + OTP_RESEND_COOLDOWN_MS),
       otp,
     };
   }
@@ -309,8 +435,16 @@ export class HostelDropEngine {
     role: 'buyer' | 'retailer';
     phone_number: string;
     otp: string;
-  }): Promise<{ phone_number: string; verified_at: Timestamp }> {
+    room_number?: string;
+  }): Promise<{
+    phone_number: string;
+    room_number: string | null;
+    verified_at: Timestamp;
+  }> {
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const requestedRoom = input.room_number?.trim()
+      ? normalizeRoomNumber(input.room_number)
+      : null;
     const otp = input.otp.trim();
     if (!/^\d{6}$/.test(otp)) {
       throw new EngineError('INVALID_INPUT', 'Enter the 6-digit OTP.');
@@ -331,8 +465,24 @@ export class HostelDropEngine {
           'OTP challenge not found for this phone number. Request a new OTP.'
         );
       }
+      if (
+        requestedRoom &&
+        challenge.room_number &&
+        challenge.room_number.trim().toLowerCase() !==
+          requestedRoom.trim().toLowerCase()
+      ) {
+        throw new EngineError(
+          'INVALID_CREDENTIALS',
+          'Room number does not match the OTP request.'
+        );
+      }
+      const resolvedRoom = requestedRoom ?? challenge.room_number ?? null;
       if (challenge.verified_at !== null) {
-        return { phone_number: phoneNumber, verified_at: challenge.verified_at };
+        return {
+          phone_number: phoneNumber,
+          room_number: resolvedRoom,
+          verified_at: challenge.verified_at,
+        };
       }
       if (toMs(challenge.expires_at) <= nowMs) {
         throw new EngineError(
@@ -348,11 +498,18 @@ export class HostelDropEngine {
       }
 
       if (!verifyPin(otp, challenge.otp_hash)) {
+        const nextAttempts = challenge.attempts + 1;
         await store.updateOtpChallenge({
           ...challenge,
-          attempts: challenge.attempts + 1,
+          attempts: nextAttempts,
         });
-        throw new EngineError('INVALID_CREDENTIALS', 'Incorrect OTP code.');
+        const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+        throw new EngineError(
+          'INVALID_CREDENTIALS',
+          remaining > 0
+            ? `Incorrect OTP code (${remaining} attempt${remaining === 1 ? '' : 's'} left).`
+            : 'Too many wrong OTP attempts. Request a new OTP.'
+        );
       }
 
       await store.updateOtpChallenge({
@@ -360,23 +517,50 @@ export class HostelDropEngine {
         verified_at: nowIso,
       });
 
-      return { phone_number: phoneNumber, verified_at: nowIso };
+      return {
+        phone_number: phoneNumber,
+        room_number: resolvedRoom,
+        verified_at: nowIso,
+      };
     });
   }
 
   async registerBuyerWithPhone(input: {
     phone_number: string;
+    room_number?: string;
+    display_name?: string;
     preferred_device_id?: string;
   }): Promise<ConsumerDevice> {
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const roomNumber = input.room_number?.trim()
+      ? normalizeRoomNumber(input.room_number)
+      : null;
+    const displayName = input.display_name?.trim() || null;
     const nowIso = toIso(this.nowMs());
 
     return this.repository.runInTransaction(async (store) => {
+      if (roomNumber) {
+        await this.assertRoomAvailableForPhone(store, roomNumber, phoneNumber);
+      }
+
       const existingByPhone = await store.getConsumerByPhone(phoneNumber);
       if (existingByPhone) {
+        if (
+          roomNumber &&
+          existingByPhone.room_number &&
+          existingByPhone.room_number.trim().toLowerCase() !==
+            roomNumber.trim().toLowerCase()
+        ) {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Wrong room number — your account is already registered to Room ${existingByPhone.room_number}. Please coordinate with Admin (customer service) to change rooms.`
+          );
+        }
         const updated: ConsumerDevice = {
           ...existingByPhone,
           phone_number: phoneNumber,
+          room_number: roomNumber ?? existingByPhone.room_number ?? null,
+          display_name: displayName ?? existingByPhone.display_name ?? null,
           phone_verified_at: existingByPhone.phone_verified_at ?? nowIso,
         };
         return store.upsertConsumerDevice(updated);
@@ -390,10 +574,14 @@ export class HostelDropEngine {
         ? {
             ...existingByDevice,
             phone_number: phoneNumber,
+            room_number: roomNumber ?? existingByDevice.room_number ?? null,
+            display_name: displayName ?? existingByDevice.display_name ?? null,
             phone_verified_at: nowIso,
           }
         : {
             device_id: targetId,
+            room_number: roomNumber,
+            display_name: displayName,
             phone_number: phoneNumber,
             phone_verified_at: nowIso,
             is_blocked: false,
@@ -768,7 +956,9 @@ export class HostelDropEngine {
 
     const bagLines = await this.normalizeBagLines(store, input.items);
 
-    const normalizedConsumerRoom = input.consumer_room?.trim() || null;
+    const normalizedConsumerRoom = input.consumer_room?.trim()
+      ? normalizeRoomNumber(input.consumer_room)
+      : null;
     if (input.delivery_type === 'delivery' && !normalizedConsumerRoom) {
       throw new EngineError(
         'INVALID_INPUT',
@@ -1232,9 +1422,11 @@ export class HostelDropEngine {
   private async refuseAndRerouteInternal(
     store: EngineStore,
     order: Order,
-    nowMs: number
+    nowMs: number,
+    options?: { applyOutOfStockPenalty?: boolean }
   ): Promise<RefusalRerouteResult> {
     const nowIso = toIso(nowMs);
+    const applyPenalty = Boolean(options?.applyOutOfStockPenalty);
     const refusedOrder: Order = {
       ...order,
       status: 'refused_seller',
@@ -1246,10 +1438,53 @@ export class HostelDropEngine {
       await store.setStockItem(order.retailer_room, item.product_id, 0);
     }
 
+    let updatedRetailerView: PublicRetailerView | undefined;
+    let penaltyApplied = 0;
+
+    if (applyPenalty) {
+      const retailer = await store.getRetailerByRoom(order.retailer_room);
+      if (!retailer) {
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Retailer room ${order.retailer_room} not found.`
+        );
+      }
+
+      // Charge flat ₹10 penalty: deduct from credit_balance_inr first, remainder to unpaid_dues_inr.
+      // Do NOT charge ₹1 commission or increment completed_orders_count.
+      const deductFromCredit = Math.min(
+        retailer.credit_balance_inr,
+        RETAILER_OUT_OF_STOCK_PENALTY_INR
+      );
+      const addedToDues = RETAILER_OUT_OF_STOCK_PENALTY_INR - deductFromCredit;
+      const nextCredit = retailer.credit_balance_inr - deductFromCredit;
+      const nextDues = retailer.unpaid_dues_inr + addedToDues;
+
+      let cycleStart = retailer.billing_cycle_started_at;
+      if (
+        retailer.unpaid_dues_inr === 0 &&
+        nextDues > 0 &&
+        nowMs - toMs(cycleStart) >= WEEKLY_KHATA_CYCLE_MS
+      ) {
+        cycleStart = nowIso;
+      }
+
+      const savedRetailer = await store.upsertRetailer({
+        ...retailer,
+        credit_balance_inr: nextCredit,
+        unpaid_dues_inr: nextDues,
+        billing_cycle_started_at: cycleStart,
+      });
+      updatedRetailerView = toPublicRetailerView(savedRetailer, nowMs);
+      penaltyApplied = RETAILER_OUT_OF_STOCK_PENALTY_INR;
+    }
+
     const refusalLog: SellerRefusalLog = {
       id: generateId('ref'),
       retailer_room: order.retailer_room,
       order_id: order.id,
+      penalty_inr: penaltyApplied,
+      reason: applyPenalty ? 'out_of_stock' : 'not_responding',
       created_at: nowIso,
     };
     await store.addSellerRefusalLog(refusalLog);
@@ -1277,6 +1512,8 @@ export class HostelDropEngine {
         refused_order: refusedOrder,
         rerouted_order: reroutedOrder,
         routing_diagnostics: null,
+        penalty_applied_inr: penaltyApplied,
+        retailer: updatedRetailerView,
       };
     } catch (err) {
       if (err instanceof EngineError && err.code === 'NO_ELIGIBLE_RETAILER') {
@@ -1284,6 +1521,8 @@ export class HostelDropEngine {
           refused_order: refusedOrder,
           rerouted_order: null,
           routing_diagnostics: err.diagnostics ?? null,
+          penalty_applied_inr: penaltyApplied,
+          retailer: updatedRetailerView,
         };
       }
       throw err;
@@ -1339,10 +1578,13 @@ export class HostelDropEngine {
           refused_order: declinedOrder,
           rerouted_order: null,
           routing_diagnostics: null,
+          penalty_applied_inr: 0,
         };
       }
 
-      return this.refuseAndRerouteInternal(store, order, nowMs);
+      return this.refuseAndRerouteInternal(store, order, nowMs, {
+        applyOutOfStockPenalty: true,
+      });
     });
   }
 
@@ -1582,51 +1824,184 @@ export class HostelDropEngine {
     });
   }
 
+  async getSpinRewardSettings(): Promise<SpinRewardSettings> {
+    return this.repository.runInTransaction((store) =>
+      store.getSpinRewardSettings()
+    );
+  }
+
+  async updateSpinRewardSettings(input: {
+    reward_title: string;
+    reward_description?: string;
+    win_probability_pct: number;
+  }): Promise<SpinRewardSettings> {
+    const rewardTitle = input.reward_title.trim();
+    if (!rewardTitle) {
+      throw new EngineError('INVALID_INPUT', 'Reward title is required.');
+    }
+    const rewardDescription = (input.reward_description ?? '').trim();
+    const pct = Number(input.win_probability_pct);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Win probability percentage must be between 0 and 100.'
+      );
+    }
+    const cleanPct = Math.round(pct);
+    const nowIso = toIso(this.nowMs());
+    return this.repository.runInTransaction((store) =>
+      store.upsertSpinRewardSettings({
+        reward_title: rewardTitle,
+        reward_description: rewardDescription,
+        win_probability_pct: cleanPct,
+        updated_at: nowIso,
+      })
+    );
+  }
+
+  async spinStreakWheel(deviceId: string): Promise<SpinWheelResult> {
+    const nowMs = this.nowMs();
+    const nowIso = toIso(nowMs);
+    return this.repository.runInTransaction(async (store) => {
+      await this.expireStaleOrdersInternal(store, nowMs);
+
+      const consumer = await this.ensureConsumerDevice(store, deviceId);
+      if (consumer.is_blocked) {
+        throw new EngineError(
+          'CONSUMER_FROZEN',
+          'Your buyer account has been blocked by Admin.'
+        );
+      }
+      if (consumer.current_streak < STREAK_REWARD_THRESHOLD) {
+        throw new EngineError(
+          'INSUFFICIENT_STREAK',
+          `You need a streak of ${STREAK_REWARD_THRESHOLD} completed orders to spin the wheel (current: ${consumer.current_streak}).`
+        );
+      }
+
+      const settings = await store.getSpinRewardSettings();
+
+      // Immediately consume/reset streak to 0 before picking outcome to block replay exploits
+      const updatedConsumer: ConsumerDevice = {
+        ...consumer,
+        current_streak: 0,
+      };
+      await store.upsertConsumerDevice(updatedConsumer);
+
+      const rollPct = this.randomFn() * 100;
+      const won = rollPct < settings.win_probability_pct;
+      const outcome = won ? 'win' : 'no_reward';
+      const lossSlices = Math.max(1, SPIN_WHEEL_SLICE_COUNT - 1);
+      const sliceIndex = won
+        ? 0
+        : Math.min(
+            SPIN_WHEEL_SLICE_COUNT - 1,
+            1 + Math.floor(this.randomFn() * lossSlices)
+          );
+
+      const spinClaim: SpinRewardClaim = {
+        id: generateId('spin'),
+        device_id: updatedConsumer.device_id,
+        consumer_room: updatedConsumer.room_number ?? null,
+        consumer_phone: updatedConsumer.phone_number ?? null,
+        outcome,
+        reward_title: settings.reward_title,
+        reward_description: settings.reward_description,
+        win_probability_pct: settings.win_probability_pct,
+        slice_index: sliceIndex,
+        status: won ? 'pending' : 'no_reward',
+        created_at: nowIso,
+        fulfilled_at: null,
+      };
+      await store.createSpinRewardClaim(spinClaim);
+
+      return {
+        outcome,
+        slice_index: sliceIndex,
+        reward_title: settings.reward_title,
+        reward_description: settings.reward_description,
+        win_probability_pct: settings.win_probability_pct,
+        spin_claim: spinClaim,
+        consumer: updatedConsumer,
+      };
+    });
+  }
+
+  async fulfillSpinRewardClaim(claimId: string): Promise<SpinRewardClaim> {
+    const cleanId = claimId.trim();
+    if (!cleanId) {
+      throw new EngineError('INVALID_INPUT', 'claim_id is required.');
+    }
+    const nowIso = toIso(this.nowMs());
+    return this.repository.runInTransaction(async (store) => {
+      const claim = await store.getSpinRewardClaimById(cleanId);
+      if (!claim) {
+        throw new EngineError(
+          'REWARD_CLAIM_NOT_FOUND',
+          'Spin reward claim not found.'
+        );
+      }
+      if (claim.outcome !== 'win') {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Only winning spin rewards can be marked fulfilled.'
+        );
+      }
+      if (claim.status === 'fulfilled') {
+        throw new EngineError(
+          'REWARD_ALREADY_FULFILLED',
+          'Spin reward has already been fulfilled.'
+        );
+      }
+      const updated: SpinRewardClaim = {
+        ...claim,
+        status: 'fulfilled',
+        fulfilled_at: nowIso,
+      };
+      await store.updateSpinRewardClaim(updated);
+      return updated;
+    });
+  }
+
   async registerRetailer(input: {
     room_number: string;
-    seller_name: string;
+    seller_name?: string;
     upi_id: string;
-    pin: string;
+    pin?: string;
     phone_number?: string;
     offers_delivery?: boolean;
   }): Promise<PublicRetailerView> {
-    const roomNumber = input.room_number.trim();
-    const sellerName = input.seller_name.trim();
+    const roomNumber = normalizeRoomNumber(input.room_number);
+    const sellerName = input.seller_name?.trim() || `Room ${roomNumber}`;
     const upiId = input.upi_id.trim();
-    const pin = input.pin.trim();
+    const pin = input.pin?.trim() ?? '';
     const phoneNumber = input.phone_number?.trim()
       ? normalizePhoneNumber(input.phone_number)
       : null;
 
-    if (!roomNumber) {
-      throw new EngineError('INVALID_INPUT', 'Room number is required.');
-    }
-    if (!sellerName) {
-      throw new EngineError('INVALID_INPUT', 'Seller name is required.');
-    }
     if (!upiId || !upiId.includes('@')) {
       throw new EngineError(
         'INVALID_INPUT',
         'A valid UPI ID (e.g. name@upi) is required.'
       );
     }
-    if (!/^\d{4}$/.test(pin)) {
+    if (pin && !/^\d{4}$/.test(pin)) {
       throw new EngineError(
         'INVALID_INPUT',
         'PIN must be exactly 4 digits.'
+      );
+    }
+    if (!pin && !phoneNumber) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Either a verified phone number or a 4-digit PIN is required.'
       );
     }
 
     const nowMs = this.nowMs();
     const nowIso = toIso(nowMs);
     return this.repository.runInTransaction(async (store) => {
-      const existing = await store.getRetailerByRoom(roomNumber);
-      if (existing) {
-        throw new EngineError(
-          'INVALID_INPUT',
-          `Room ${roomNumber} already has a seller account. Use Sign In instead.`
-        );
-      }
+      await this.assertRoomAvailableForPhone(store, roomNumber, null);
       if (phoneNumber) {
         const existingPhone = await store.getRetailerByPhone(phoneNumber);
         if (existingPhone) {
@@ -1658,7 +2033,7 @@ export class HostelDropEngine {
       const saved = await store.upsertRetailer(retailer);
       await store.setRetailerCredential({
         room_number: roomNumber,
-        pin_hash: hashPin(pin),
+        pin_hash: hashPin(pin || generateId('otp_only')),
       });
 
       const products = await store.listProducts();
@@ -1669,6 +2044,80 @@ export class HostelDropEngine {
       }
 
       return toPublicRetailerView(saved, nowMs);
+    });
+  }
+
+  async authenticateRetailerByPhoneAndRoom(
+    rawRoomNumber: string,
+    rawPhoneNumber: string
+  ): Promise<PublicRetailerView> {
+    const roomNumber = normalizeRoomNumber(rawRoomNumber);
+    const phoneNumber = normalizePhoneNumber(rawPhoneNumber);
+    const nowMs = this.nowMs();
+    const nowIso = toIso(nowMs);
+
+    return this.repository.runInTransaction(async (store) => {
+      const retailer = await store.getRetailerByRoom(roomNumber);
+      if (!retailer) {
+        const consumerOwner = await store.getConsumerByRoom(roomNumber);
+        if (consumerOwner) {
+          throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+        }
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Room ${roomNumber} is not registered yet. Use Create Seller Account.`
+        );
+      }
+      if (retailer.phone_number && retailer.phone_number !== phoneNumber) {
+        throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+      }
+      if (!retailer.phone_number) {
+        const existingPhoneOwner = await store.getRetailerByPhone(phoneNumber);
+        if (
+          existingPhoneOwner &&
+          existingPhoneOwner.room_number !== retailer.room_number
+        ) {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Phone number ${phoneNumber} is already registered to Room ${existingPhoneOwner.room_number}.`
+          );
+        }
+      }
+
+      const updated = await store.upsertRetailer({
+        ...retailer,
+        phone_number: retailer.phone_number ?? phoneNumber,
+        phone_verified_at: retailer.phone_verified_at ?? nowIso,
+        last_seen: nowIso,
+      });
+      return toPublicRetailerView(updated, nowMs);
+    });
+  }
+
+  async enterRegisteredRetailerByRoom(
+    rawRoomNumber: string
+  ): Promise<PublicRetailerView> {
+    const roomNumber = normalizeRoomNumber(rawRoomNumber);
+    const nowMs = this.nowMs();
+    const nowIso = toIso(nowMs);
+    return this.repository.runInTransaction(async (store) => {
+      const retailer = await store.getRetailerByRoom(roomNumber);
+      if (!retailer) {
+        const consumerOwner = await store.getConsumerByRoom(roomNumber);
+        if (consumerOwner) {
+          throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+        }
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Room ${roomNumber} is not registered yet. Use Create Seller Account.`
+        );
+      }
+
+      const updated = await store.upsertRetailer({
+        ...retailer,
+        last_seen: nowIso,
+      });
+      return toPublicRetailerView(updated, nowMs);
     });
   }
 
@@ -1873,16 +2322,21 @@ export class HostelDropEngine {
     active_order: BuyerOrderView | null;
     recent_orders: BuyerOrderView[];
     reward_claims: RewardClaim[];
+    spin_settings: SpinRewardSettings;
+    spin_claims: SpinRewardClaim[];
   }> {
     const nowMs = this.nowMs();
     return this.repository.runInTransaction(async (store) => {
       await this.expireStaleOrdersInternal(store, nowMs);
       const consumer = await this.ensureConsumerDevice(store, deviceId);
-      const [orders, rewardClaims, retailers] = await Promise.all([
-        store.listOrders({ device_id: consumer.device_id }),
-        store.listRewardClaims({ device_id: consumer.device_id }),
-        store.listRetailers(),
-      ]);
+      const [orders, rewardClaims, retailers, spinSettings, spinClaims] =
+        await Promise.all([
+          store.listOrders({ device_id: consumer.device_id }),
+          store.listRewardClaims({ device_id: consumer.device_id }),
+          store.listRetailers(),
+          store.getSpinRewardSettings(),
+          store.listSpinRewardClaims(consumer.device_id),
+        ]);
       const retailerMap = new Map(retailers.map((r) => [r.room_number, r]));
 
       const views: BuyerOrderView[] = [];
@@ -1910,6 +2364,8 @@ export class HostelDropEngine {
         active_order: activeOrder,
         recent_orders: views,
         reward_claims: rewardClaims,
+        spin_settings: spinSettings,
+        spin_claims: spinClaims,
       };
     });
   }
@@ -1989,6 +2445,59 @@ export class HostelDropEngine {
     });
   }
 
+  async listSmsSenderNumbers(): Promise<SmsSenderNumber[]> {
+    return this.repository.runInTransaction((store) =>
+      store.listSmsSenderNumbers()
+    );
+  }
+
+  async getActiveSmsSenderNumber(): Promise<SmsSenderNumber | null> {
+    return this.repository.runInTransaction(async (store) => {
+      const all = await store.listSmsSenderNumbers();
+      return all.find((s) => s.is_active) ?? all[0] ?? null;
+    });
+  }
+
+  async addSmsSenderNumber(input: {
+    phone_number: string;
+    label?: string;
+    set_active?: boolean;
+  }): Promise<SmsSenderNumber[]> {
+    const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const label = input.label?.trim() || 'Admin Sender';
+    const nowIso = toIso(this.nowMs());
+    return this.repository.runInTransaction(async (store) => {
+      const existingList = await store.listSmsSenderNumbers();
+      const shouldActivate =
+        Boolean(input.set_active) || existingList.length === 0;
+      await store.upsertSmsSenderNumber({
+        phone_number: phoneNumber,
+        label,
+        is_active: shouldActivate,
+        created_at: nowIso,
+      });
+      return store.listSmsSenderNumbers();
+    });
+  }
+
+  async setActiveSmsSenderNumber(
+    phoneNumberRaw: string
+  ): Promise<SmsSenderNumber[]> {
+    const phoneNumber = normalizePhoneNumber(phoneNumberRaw);
+    return this.repository.runInTransaction((store) =>
+      store.setActiveSmsSenderNumber(phoneNumber)
+    );
+  }
+
+  async removeSmsSenderNumber(
+    phoneNumberRaw: string
+  ): Promise<SmsSenderNumber[]> {
+    const phoneNumber = normalizePhoneNumber(phoneNumberRaw);
+    return this.repository.runInTransaction((store) =>
+      store.deleteSmsSenderNumber(phoneNumber)
+    );
+  }
+
   async getAdminDashboardData(): Promise<{
     retailers: AdminRetailerSummary[];
     consumers: ConsumerDevice[];
@@ -1997,20 +2506,35 @@ export class HostelDropEngine {
     refusal_logs: SellerRefusalLog[];
     products: Product[];
     reward_claims: RewardClaim[];
+    sms_sender_numbers: SmsSenderNumber[];
+    spin_settings: SpinRewardSettings;
+    spin_claims: SpinRewardClaim[];
   }> {
     const nowMs = this.nowMs();
     return this.repository.runInTransaction(async (store) => {
       await this.expireStaleOrdersInternal(store, nowMs);
 
-      const [retailers, consumers, orders, refusalLogs, products, rewardClaims] =
-        await Promise.all([
-          store.listRetailers(),
-          store.listConsumerDevices(),
-          store.listOrders(),
-          store.listSellerRefusalLogs(),
-          store.listProducts(),
-          store.listRewardClaims(),
-        ]);
+      const [
+        retailers,
+        consumers,
+        orders,
+        refusalLogs,
+        products,
+        rewardClaims,
+        smsSenderNumbers,
+        spinSettings,
+        spinClaims,
+      ] = await Promise.all([
+        store.listRetailers(),
+        store.listConsumerDevices(),
+        store.listOrders(),
+        store.listSellerRefusalLogs(),
+        store.listProducts(),
+        store.listRewardClaims(),
+        store.listSmsSenderNumbers(),
+        store.getSpinRewardSettings(),
+        store.listSpinRewardClaims(),
+      ]);
 
       const refusalCount24h = new Map<string, number>();
       for (const log of refusalLogs) {
@@ -2056,6 +2580,9 @@ export class HostelDropEngine {
         refusal_logs: refusalLogs,
         products: products.filter((p) => !p.is_removed),
         reward_claims: rewardClaims,
+        sms_sender_numbers: smsSenderNumbers,
+        spin_settings: spinSettings,
+        spin_claims: spinClaims,
       };
     });
   }
@@ -2154,6 +2681,146 @@ export class HostelDropEngine {
         blocked_reason: blocked ? reason?.trim() || 'Blocked by Admin' : null,
         frozen_until: blocked ? consumer.frozen_until : null,
       });
+    });
+  }
+
+  async adminReleaseConsumerRoom(deviceId: string): Promise<ConsumerDevice> {
+    const cleanId = deviceId.trim();
+    if (!cleanId) {
+      throw new EngineError('INVALID_INPUT', 'device_id is required.');
+    }
+    return this.repository.runInTransaction(async (store) => {
+      const consumer = await store.getConsumerDevice(cleanId);
+      if (!consumer) {
+        throw new EngineError('INVALID_INPUT', `Buyer '${cleanId}' not found.`);
+      }
+      return store.upsertConsumerDevice({
+        ...consumer,
+        room_number: null,
+      });
+    });
+  }
+
+  async adminReassignRoom(
+    input: AdminReassignRoomInput
+  ): Promise<AdminReassignRoomResult> {
+    const targetId = input.target_id.trim();
+    if (!targetId) {
+      throw new EngineError('INVALID_INPUT', 'target_id is required.');
+    }
+    const newRoom = normalizeRoomNumber(input.new_room_number);
+    const nowMs = this.nowMs();
+
+    return this.repository.runInTransaction(async (store) => {
+      let releasedConsumerId: string | null = null;
+
+      if (input.target_type === 'retailer') {
+        const currentRetailer = await store.getRetailerByRoom(targetId);
+        if (!currentRetailer) {
+          throw new EngineError(
+            'RETAILER_NOT_FOUND',
+            `Retailer room ${targetId} not found.`
+          );
+        }
+
+        const openOrders = await store.listOrders({
+          retailer_room: currentRetailer.room_number,
+          statuses: ['pending_acceptance', 'active'],
+        });
+        if (openOrders.length > 0) {
+          throw new EngineError(
+            'ACTIVE_ORDER_EXISTS',
+            `Room ${currentRetailer.room_number} has an open order. Complete or cancel it before reassigning the room.`
+          );
+        }
+
+        const conflictingRetailer = await store.getRetailerByRoom(newRoom);
+        if (
+          conflictingRetailer &&
+          conflictingRetailer.room_number !== currentRetailer.room_number
+        ) {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Room ${newRoom} is already registered to Retailer ${conflictingRetailer.seller_name}. Reassign or resolve that retailer account first.`
+          );
+        }
+
+        const conflictingConsumer = await store.getConsumerByRoom(newRoom);
+        if (conflictingConsumer) {
+          if (input.release_conflicting_consumer) {
+            await store.upsertConsumerDevice({
+              ...conflictingConsumer,
+              room_number: null,
+            });
+            releasedConsumerId = conflictingConsumer.device_id;
+          } else {
+            throw new EngineError(
+              'INVALID_INPUT',
+              `Room ${newRoom} is currently claimed by Consumer ${conflictingConsumer.phone_number || conflictingConsumer.device_id}. Release or transfer that consumer room first.`
+            );
+          }
+        }
+
+        const updatedRetailer = await store.reassignRetailerRoom(
+          currentRetailer.room_number,
+          newRoom
+        );
+        return {
+          target_type: 'retailer',
+          previous_room_number: currentRetailer.room_number,
+          new_room_number: newRoom,
+          released_consumer_device_id: releasedConsumerId,
+          retailer: toPublicRetailerView(updatedRetailer, nowMs),
+        };
+      }
+
+      const currentConsumer = await store.getConsumerDevice(targetId);
+      if (!currentConsumer) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Consumer '${targetId}' not found.`
+        );
+      }
+
+      const conflictingRetailer = await store.getRetailerByRoom(newRoom);
+      if (conflictingRetailer) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Room ${newRoom} is already registered to Retailer ${conflictingRetailer.seller_name}. Reassign that retailer first.`
+        );
+      }
+
+      const conflictingConsumer = await store.getConsumerByRoom(newRoom);
+      if (
+        conflictingConsumer &&
+        conflictingConsumer.device_id !== currentConsumer.device_id
+      ) {
+        if (input.release_conflicting_consumer) {
+          await store.upsertConsumerDevice({
+            ...conflictingConsumer,
+            room_number: null,
+          });
+          releasedConsumerId = conflictingConsumer.device_id;
+        } else {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Room ${newRoom} is already claimed by Consumer ${conflictingConsumer.phone_number || conflictingConsumer.device_id}. Check "Release conflicting consumer room" or release it first.`
+          );
+        }
+      }
+
+      const updatedConsumer = await store.upsertConsumerDevice({
+        ...currentConsumer,
+        room_number: newRoom,
+      });
+
+      return {
+        target_type: 'consumer',
+        previous_room_number: currentConsumer.room_number ?? null,
+        new_room_number: newRoom,
+        released_consumer_device_id: releasedConsumerId,
+        consumer: updatedConsumer,
+      };
     });
   }
 

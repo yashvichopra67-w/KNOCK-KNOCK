@@ -122,6 +122,86 @@ export async function POST(req: NextRequest) {
         );
         return NextResponse.json({ consumer });
       }
+      case 'admin_reassign_room': {
+        const targetType =
+          body.target_type === 'retailer'
+            ? 'retailer'
+            : body.target_type === 'consumer'
+              ? 'consumer'
+              : null;
+        if (!targetType) {
+          return NextResponse.json(
+            {
+              error: 'target_type must be retailer or consumer.',
+              code: 'INVALID_INPUT',
+            },
+            { status: 400 }
+          );
+        }
+        const result = await engine.adminReassignRoom({
+          target_type: targetType,
+          target_id: String(body.target_id ?? ''),
+          new_room_number: String(body.new_room_number ?? ''),
+          release_conflicting_consumer: Boolean(
+            body.release_conflicting_consumer
+          ),
+        });
+        return NextResponse.json(result);
+      }
+      case 'admin_release_consumer_room': {
+        const consumer = await engine.adminReleaseConsumerRoom(
+          String(body.device_id ?? '')
+        );
+        return NextResponse.json({ consumer });
+      }
+      case 'update_spin_settings': {
+        const spin_settings = await engine.updateSpinRewardSettings({
+          reward_title: String(body.reward_title ?? ''),
+          reward_description:
+            typeof body.reward_description === 'string'
+              ? body.reward_description
+              : '',
+          win_probability_pct: Number(body.win_probability_pct),
+        });
+        return NextResponse.json({ spin_settings });
+      }
+      case 'fulfill_spin_reward': {
+        const spin_claim = await engine.fulfillSpinRewardClaim(
+          String(body.claim_id ?? '')
+        );
+        return NextResponse.json({ spin_claim });
+      }
+      case 'add_sms_sender': {
+        const rawPhone = String(body.phone_number ?? '');
+        const sms_sender_numbers = await engine.addSmsSenderNumber({
+          phone_number: rawPhone,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          set_active: Boolean(body.set_active),
+        });
+        const tail = rawPhone.replace(/\D/g, '').slice(-10);
+        const sender =
+          sms_sender_numbers.find((s) =>
+            tail ? s.phone_number.replace(/\D/g, '').endsWith(tail) : false
+          ) ??
+          sms_sender_numbers[sms_sender_numbers.length - 1] ??
+          null;
+        return NextResponse.json(
+          { sender, sms_sender_numbers },
+          { status: 201 }
+        );
+      }
+      case 'set_active_sms_sender': {
+        const sms_sender_numbers = await engine.setActiveSmsSenderNumber(
+          String(body.phone_number ?? '')
+        );
+        return NextResponse.json({ sms_sender_numbers });
+      }
+      case 'remove_sms_sender': {
+        const sms_sender_numbers = await engine.removeSmsSenderNumber(
+          String(body.phone_number ?? '')
+        );
+        return NextResponse.json({ sms_sender_numbers });
+      }
       case 'touch_all_open_retailers': {
         const adminData = await engine.getAdminDashboardData();
         for (const r of adminData.retailers) {

@@ -2,6 +2,8 @@ import type { SecretLetter } from './types';
 
 export const COMMISSION_INR = 1 as const;
 export const COMMISSION_PER_UNIT_INR = 1 as const;
+export const RETAILER_FREEZE_DUES_THRESHOLD_INR = 20;
+export const RETAILER_OUT_OF_STOCK_PENALTY_INR = 10;
 export const DELIVERY_FEE_INR = 5 as const;
 export const PICKUP_FEE_INR = 0 as const;
 
@@ -10,7 +12,19 @@ export const WEEKLY_KHATA_CYCLE_MS = WEEKLY_KHATA_CYCLE_DAYS * 24 * 60 * 60 * 10
 export const SELLER_ALERT_CHIME_DURATION_MS = 10_000;
 
 export const OTP_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
+export const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 export const OTP_MAX_ATTEMPTS = 5;
+
+export const DEFAULT_ADMIN_SMS_SENDERS: ReadonlyArray<{
+  phone_number: string;
+  label: string;
+}> = [
+  { phone_number: '+15005550006', label: 'Primary OTP Gateway' },
+  { phone_number: '+919800000001', label: 'HostelDrop Backup Line' },
+];
+
+export const ROOM_NOT_AVAILABLE_MESSAGE =
+  'Room number not available — this room number is already in use. Please coordinate with Admin (customer service).';
 
 export const RETAILER_HEARTBEAT_TTL_MS = 3 * 60 * 1000; // 3 minutes
 export const ORDER_EXPIRY_MS = 20 * 60 * 1000; // 20 minutes
@@ -28,5 +42,10 @@ export const RECENT_SELLER_ROOMS_LIMIT = 3;
 
 export const STREAK_REWARD_THRESHOLD = 20;
 export const REWARD_SELLER_CREDIT_INR = 10;
+export const DEFAULT_SPIN_REWARD_TITLE = 'Special Surprise Voucher';
+export const DEFAULT_SPIN_REWARD_DESCRIPTION =
+  'Admin-fulfilled HostelDrop 20-order streak spin reward.';
+export const DEFAULT_SPIN_WIN_PROBABILITY_PCT = 10;
+export const SPIN_WHEEL_SLICE_COUNT = 8;
 
 export const SECRET_LETTERS: readonly SecretLetter[] = ['A', 'K', 'P', 'T'] as const;

@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { EngineError } from '@/lib/engine';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
-import { getAuthenticatedBuyerFromRequest } from '@/lib/server/retailer-auth';
+import {
+  extractRetailerTokenFromRequest,
+  getAuthenticatedBuyerFromRequest,
+  verifyRetailerToken,
+} from '@/lib/server/retailer-auth';
 import {
   decryptCandidateRoom,
   sanitizeBuyerOrderViewForClient,
@@ -15,6 +19,35 @@ export async function POST(req: NextRequest) {
     const deviceId = authBuyer?.device_id || String(body.device_id ?? '');
 
     const engine = getEngine();
+    let verifiedDeliveryRoom: string | null = null;
+    if (body.delivery_type === 'delivery') {
+      if (authBuyer) {
+        verifiedDeliveryRoom = authBuyer.room_number?.trim() || null;
+        if (!verifiedDeliveryRoom) {
+          const buyerData = await engine.getBuyerDashboardData(
+            authBuyer.device_id
+          );
+          verifiedDeliveryRoom =
+            buyerData.consumer?.room_number?.trim() || null;
+        }
+      } else {
+        const retailerToken = extractRetailerTokenFromRequest(req);
+        const authRetailer = await verifyRetailerToken(retailerToken);
+        verifiedDeliveryRoom = authRetailer?.room_number?.trim() || null;
+      }
+
+      if (!verifiedDeliveryRoom) {
+        return NextResponse.json(
+          {
+            error:
+              'Room-to-Room Service requires logging in with your room number first.',
+            code: 'UNAUTHORIZED',
+          },
+          { status: 401 }
+        );
+      }
+    }
+
     const existingActive = await engine.getMyActiveOrder(deviceId);
     if (existingActive) {
       return NextResponse.json(
@@ -44,7 +77,10 @@ export async function POST(req: NextRequest) {
         device_id: deviceId,
         items: body.items,
         delivery_type: body.delivery_type,
-        consumer_room: body.consumer_room ?? null,
+        consumer_room:
+          body.delivery_type === 'delivery'
+            ? verifiedDeliveryRoom
+            : (body.consumer_room ?? null),
         target_retailer_room: explicitTarget ?? candidateRoom,
       });
     } catch (err) {
@@ -60,7 +96,10 @@ export async function POST(req: NextRequest) {
           device_id: deviceId,
           items: body.items,
           delivery_type: body.delivery_type,
-          consumer_room: body.consumer_room ?? null,
+          consumer_room:
+            body.delivery_type === 'delivery'
+              ? verifiedDeliveryRoom
+              : (body.consumer_room ?? null),
           target_retailer_room: null,
         });
       } else {

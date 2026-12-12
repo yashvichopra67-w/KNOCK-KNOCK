@@ -81,6 +81,12 @@ describe('Master Catalog & Seed Data', () => {
     ).toBe(false);
     expect(
       isRetailerFrozen(
+        { unpaid_dues_inr: 20, billing_cycle_started_at: twoDaysAgo, is_blocked: false },
+        BASE_TIME
+      )
+    ).toBe(true);
+    expect(
+      isRetailerFrozen(
         { unpaid_dues_inr: 1, billing_cycle_started_at: eightDaysAgo, is_blocked: false },
         BASE_TIME
       )
@@ -419,10 +425,21 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
 });
 
 describe('Refusals, Rerouting & Buyer Cancellations', () => {
-  it('zeros failing seller stock, logs refusal, charges ₹0, and auto-reroutes when seller taps "Can\'t fulfil"', async () => {
+  it('zeros failing seller stock, logs refusal, charges flat ₹10 penalty (without ₹1 commission), and auto-reroutes when seller taps "Can\'t fulfil"', async () => {
     const clock = createClock();
     const repo = createSeededRepository(new Date(clock.now()).toISOString());
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+
+    // Give buyer an initial streak of 3 to verify no streak penalty on buyer
+    await repo.upsertConsumerDevice({
+      device_id: 'dev-reroute',
+      current_streak: 3,
+      strikes_count: 0,
+      last_strike_at: null,
+      frozen_until: null,
+      recent_seller_rooms: [],
+      refusal_timestamps: [],
+    });
 
     // Both 101 and 204 have Maggi + Tedhe Medhe; give 101 older/null last_assigned_at -> picks 101 first
     const first = await engine.placeOrder({
@@ -438,22 +455,101 @@ describe('Refusals, Rerouting & Buyer Cancellations', () => {
 
     const refusal = await engine.refuseOrderBySeller(first.order.id, '101');
     expect(refusal.refused_order.status).toBe('refused_seller');
+    expect(refusal.penalty_applied_inr).toBe(10);
     // Stock set to 0 on failing seller (never restore phantom stock)
     expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(0);
     expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(0);
 
-    // No ₹1 commission charged to 101
+    // Flat ₹10 penalty added to unpaid_dues_inr; ₹0 commission and completed_orders_count stays 0
     const r101 = await repo.getRetailerByRoom('101');
-    expect(r101?.unpaid_dues_inr).toBe(0);
+    expect(r101?.unpaid_dues_inr).toBe(10);
+    expect(r101?.credit_balance_inr).toBe(0);
+    expect(r101?.completed_orders_count).toBe(0);
+    expect(refusal.retailer?.unpaid_dues_inr).toBe(10);
 
-    // Rerouted to 204 with rerouted_from_order_id link
+    // Rerouted to 204 with rerouted_from_order_id link and no buyer streak penalty
     expect(refusal.rerouted_order?.order.retailer_room).toBe('204');
     expect(refusal.rerouted_order?.order.rerouted_from_order_id).toBe(
       first.order.id
     );
+    const dev = await repo.getConsumerDevice('dev-reroute');
+    expect(dev?.current_streak).toBe(3);
 
     const logs = await repo.listSellerRefusalLogs('101');
     expect(logs).toHaveLength(1);
+    expect(logs[0].penalty_inr).toBe(10);
+    expect(logs[0].reason).toBe('out_of_stock');
+  });
+
+  it('deducts ₹10 out-of-stock penalty from credit_balance_inr first, freezes seller at unpaid_dues_inr >= 20, and charges ₹0 on pending decline', async () => {
+    const clock = createClock();
+    const repo = createSeededRepository(new Date(clock.now()).toISOString());
+    const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+
+    // 1. Declining while pending_acceptance restores stock and charges ₹0 penalty
+    const pendingOrder = await engine.placeOrder({
+      device_id: 'dev-pending-decline',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
+    });
+    expect(pendingOrder.order.retailer_room).toBe('101');
+    const pendingDecline = await engine.refuseOrderBySeller(
+      pendingOrder.order.id,
+      '101'
+    );
+    expect(pendingDecline.penalty_applied_inr).toBe(0);
+    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
+    expect((await repo.getRetailerByRoom('101'))?.unpaid_dues_inr).toBe(0);
+
+    // 2. Room 308 starts with credit_balance_inr = 2, unpaid_dues_inr = 0.
+    // After accepting and refusing as out-of-stock: ₹2 deducted from credit -> 0, remaining ₹8 added to dues -> 8.
+    const o308 = await engine.placeOrder({
+      device_id: 'dev-credit-penalty',
+      delivery_type: 'delivery',
+      consumer_room: '501',
+      items: [{ product_id: 'single-line-notebook', quantity: 1 }],
+    });
+    expect(o308.order.retailer_room).toBe('308');
+    await engine.acceptOrderBySeller(o308.order.id, '308');
+    const ref308 = await engine.refuseOrderBySeller(o308.order.id, '308');
+    expect(ref308.penalty_applied_inr).toBe(10);
+    expect(ref308.retailer?.credit_balance_inr).toBe(0);
+    expect(ref308.retailer?.unpaid_dues_inr).toBe(8);
+    expect(ref308.retailer?.is_frozen).toBe(false);
+
+    // 3. Room 204 starts with unpaid_dues_inr = 5; bump to 10 so one ₹10 penalty pushes dues to 20 -> frozen!
+    const r204Init = await repo.getRetailerByRoom('204');
+    await repo.upsertRetailer({ ...r204Init!, unpaid_dues_inr: 10 });
+    await engine.updateRetailerSettings('101', { is_open: false });
+    await engine.updateRetailerSettings('308', { is_open: false });
+
+    const o204 = await engine.placeOrder({
+      device_id: 'dev-freeze-penalty',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'red-bull-250ml', quantity: 1 }],
+    });
+    expect(o204.order.retailer_room).toBe('204');
+    await engine.acceptOrderBySeller(o204.order.id, '204');
+
+    const ref204 = await engine.refuseOrderBySeller(o204.order.id, '204');
+    expect(ref204.penalty_applied_inr).toBe(10);
+    expect(ref204.retailer?.unpaid_dues_inr).toBe(20);
+    expect(ref204.retailer?.is_frozen).toBe(true);
+
+    // Room 204 is now frozen and excluded from future place_order routing even with fresh stock
+    await engine.updateRetailerStock('204', 'red-bull-250ml', 5);
+    await expect(
+      engine.placeOrder({
+        device_id: 'dev-after-freeze',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'red-bull-250ml', quantity: 1 }],
+      })
+    ).rejects.toMatchObject({ code: 'NO_ELIGIBLE_RETAILER' });
+
+    // Settling dues in /admin unfreezes Room 204
+    const settled204 = await engine.settleRetailerDues('204');
+    expect(settled204.unpaid_dues_inr).toBe(0);
+    expect(settled204.is_frozen).toBe(false);
   });
 
   it('enforces 5-minute wait on "Seller not responding", reroutes first time, and treats 2nd use within 24h as buyer cancellation', async () => {
@@ -631,7 +727,8 @@ describe('Admin Controls, Refusal Flagging & Seller Auth', () => {
     expect(authOk.room_number).toBe('101');
     expect(authOk.is_frozen).toBe(false);
 
-    // Log 3 refusals for room 204 across 3 orders (close 308 temporarily so all 3 route to 204)
+    // Log 3 refusals for room 204 across 3 orders (close 308 temporarily so all 3 route to 204;
+    // settle dues if 204 hits the ₹20 freeze cap after the 2nd ₹10 penalty)
     await engine.updateRetailerSettings('308', { is_open: false });
     for (let i = 0; i < 3; i++) {
       await engine.updateRetailerStock('204', 'red-bull-250ml', 2);
@@ -642,7 +739,10 @@ describe('Admin Controls, Refusal Flagging & Seller Auth', () => {
       });
       expect(o.order.retailer_room).toBe('204');
       await engine.acceptOrderBySeller(o.order.id, '204');
-      await engine.refuseOrderBySeller(o.order.id, '204');
+      const refRes = await engine.refuseOrderBySeller(o.order.id, '204');
+      if (refRes.retailer?.is_frozen) {
+        await engine.settleRetailerDues('204');
+      }
     }
     await engine.updateRetailerSettings('308', { is_open: true });
 

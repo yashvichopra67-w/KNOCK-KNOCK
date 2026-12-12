@@ -1,7 +1,13 @@
+import { randomInt } from 'node:crypto';
 import {
+  DEFAULT_SPIN_REWARD_DESCRIPTION,
+  DEFAULT_SPIN_REWARD_TITLE,
+  DEFAULT_SPIN_WIN_PROBABILITY_PCT,
   MAX_WRONG_SECRET_ATTEMPTS,
   OTP_EXPIRY_MS,
   OTP_MAX_ATTEMPTS,
+  OTP_RESEND_COOLDOWN_MS,
+  ROOM_NOT_AVAILABLE_MESSAGE,
   SELLER_REFUSAL_FLAG_THRESHOLD,
   SELLER_REFUSAL_FLAG_WINDOW_MS,
 } from '@/lib/engine/constants';
@@ -10,9 +16,11 @@ import {
   generateOtpCode,
   hashPin,
   normalizePhoneNumber,
+  normalizeRoomNumber,
   verifyPin,
 } from '@/lib/engine/crypto';
 import { EngineError, type EngineErrorCode } from '@/lib/engine/errors';
+import { createInitialSmsSenderNumbers } from '@/lib/engine/seed';
 import {
   toPublicRetailerView,
   type AdminRetailerSummary,
@@ -23,6 +31,8 @@ import {
   type VerifyHandoverResult,
 } from '@/lib/engine/engine';
 import type {
+  AdminReassignRoomInput,
+  AdminReassignRoomResult,
   BuyerOrderView,
   ConsumerDevice,
   Order,
@@ -40,6 +50,10 @@ import type {
   SecretLetter,
   SellerOrderView,
   SellerRefusalLog,
+  SmsSenderNumber,
+  SpinRewardClaim,
+  SpinRewardSettings,
+  SpinWheelResult,
   StorefrontListing,
   Timestamp,
 } from '@/lib/engine/types';
@@ -172,22 +186,165 @@ export class SupabaseHostelDropService {
     };
   }
 
+  private async assertRoomAvailableForPhone(
+    roomNumber: string,
+    phoneNumber: string | null
+  ): Promise<void> {
+    const supabase = getSupabaseAdminClient();
+    const [{ data: retailerRow, error: retErr }, { data: consumerRow, error: conErr }] =
+      await Promise.all([
+        supabase
+          .from('retailers')
+          .select('room_number, phone_number')
+          .ilike('room_number', roomNumber)
+          .maybeSingle(),
+        supabase
+          .from('consumer_devices')
+          .select('device_id, room_number, phone_number')
+          .ilike('room_number', roomNumber)
+          .maybeSingle(),
+      ]);
+    if (retErr) throw new Error(retErr.message);
+    if (conErr) throw new Error(conErr.message);
+
+    if (
+      retailerRow &&
+      (!phoneNumber ||
+        !retailerRow.phone_number ||
+        retailerRow.phone_number !== phoneNumber)
+    ) {
+      throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+    }
+    if (
+      consumerRow &&
+      (!phoneNumber ||
+        !consumerRow.phone_number ||
+        consumerRow.phone_number !== phoneNumber)
+    ) {
+      throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+    }
+  }
+
   async requestPhoneOtp(
     role: 'buyer' | 'retailer',
-    rawPhone: string
+    rawPhone: string,
+    options?: {
+      room_number?: string;
+      mode?: 'signin' | 'register';
+    }
   ): Promise<{
     challenge_id: string;
     phone_number: string;
+    room_number: string | null;
+    sender_number: string | null;
     expires_at: Timestamp;
+    resend_available_at: Timestamp;
     otp: string;
   }> {
     const phoneNumber = normalizePhoneNumber(rawPhone);
-    const otp = generateOtpCode();
+    const roomNumber = options?.room_number?.trim()
+      ? normalizeRoomNumber(options.room_number)
+      : null;
+    const mode = options?.mode ?? 'signin';
     const nowMs = Date.now();
+    const supabase = getSupabaseAdminClient();
+
+    // Enforce resend cooldown
+    const { data: latestRow, error: latestErr } = await supabase
+      .from('phone_otp_challenges')
+      .select('created_at')
+      .eq('role', role)
+      .eq('phone_number', phoneNumber)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (latestErr) throw new Error(latestErr.message);
+
+    if (latestRow?.created_at) {
+      const elapsedMs = nowMs - new Date(latestRow.created_at).getTime();
+      if (elapsedMs < OTP_RESEND_COOLDOWN_MS) {
+        const remainingSec = Math.max(
+          1,
+          Math.ceil((OTP_RESEND_COOLDOWN_MS - elapsedMs) / 1000)
+        );
+        throw new EngineError(
+          'RATE_LIMITED',
+          `Please wait ${remainingSec}s before requesting another OTP.`,
+          { retryAfterSeconds: remainingSec }
+        );
+      }
+    }
+
+    if (role === 'retailer' && mode === 'register') {
+      if (roomNumber) {
+        await this.assertRoomAvailableForPhone(roomNumber, null);
+      }
+      const { data: phoneOwner, error: phoneErr } = await supabase
+        .from('retailers')
+        .select('room_number')
+        .eq('phone_number', phoneNumber)
+        .maybeSingle();
+      if (phoneErr) throw new Error(phoneErr.message);
+      if (phoneOwner) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Phone number ${phoneNumber} is already registered to Room ${phoneOwner.room_number}.`
+        );
+      }
+    } else if (role === 'retailer' && mode === 'signin' && roomNumber) {
+      const { data: existingRet, error: retErr } = await supabase
+        .from('retailers')
+        .select('room_number, phone_number')
+        .ilike('room_number', roomNumber)
+        .maybeSingle();
+      if (retErr) throw new Error(retErr.message);
+
+      if (!existingRet) {
+        const { data: conOwner } = await supabase
+          .from('consumer_devices')
+          .select('phone_number')
+          .ilike('room_number', roomNumber)
+          .maybeSingle();
+        if (conOwner && conOwner.phone_number !== phoneNumber) {
+          throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+        }
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Room ${roomNumber} is not registered yet. Use Create Seller Account.`
+        );
+      }
+      if (
+        existingRet.phone_number &&
+        existingRet.phone_number !== phoneNumber
+      ) {
+        throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+      }
+    } else if (role === 'buyer' && roomNumber) {
+      await this.assertRoomAvailableForPhone(roomNumber, phoneNumber);
+      const { data: phoneBuyer } = await supabase
+        .from('consumer_devices')
+        .select('room_number')
+        .eq('phone_number', phoneNumber)
+        .maybeSingle();
+      if (
+        phoneBuyer?.room_number &&
+        phoneBuyer.room_number.trim().toLowerCase() !==
+          roomNumber.trim().toLowerCase()
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Wrong room number — your account is already registered to Room ${phoneBuyer.room_number}. Please coordinate with Admin (customer service) to change rooms.`
+        );
+      }
+    }
+
+    const activeSender = await this.getActiveSmsSenderNumber();
+    const otp = generateOtpCode();
     const challenge: PhoneOtpChallenge = {
       id: generateId('otp'),
       role,
       phone_number: phoneNumber,
+      room_number: roomNumber,
       otp_hash: hashPin(otp, 6),
       attempts: 0,
       expires_at: new Date(nowMs + OTP_EXPIRY_MS).toISOString(),
@@ -195,7 +352,6 @@ export class SupabaseHostelDropService {
       created_at: new Date(nowMs).toISOString(),
     };
 
-    const supabase = getSupabaseAdminClient();
     const { error } = await supabase
       .from('phone_otp_challenges')
       .insert(challenge);
@@ -204,7 +360,10 @@ export class SupabaseHostelDropService {
     return {
       challenge_id: challenge.id,
       phone_number: phoneNumber,
+      room_number: roomNumber,
+      sender_number: activeSender?.phone_number ?? null,
       expires_at: challenge.expires_at,
+      resend_available_at: new Date(nowMs + OTP_RESEND_COOLDOWN_MS).toISOString(),
       otp,
     };
   }
@@ -214,8 +373,16 @@ export class SupabaseHostelDropService {
     role: 'buyer' | 'retailer';
     phone_number: string;
     otp: string;
-  }): Promise<{ phone_number: string; verified_at: Timestamp }> {
+    room_number?: string;
+  }): Promise<{
+    phone_number: string;
+    room_number: string | null;
+    verified_at: Timestamp;
+  }> {
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const requestedRoom = input.room_number?.trim()
+      ? normalizeRoomNumber(input.room_number)
+      : null;
     const otp = input.otp.trim();
     if (!/^\d{6}$/.test(otp)) {
       throw new EngineError('INVALID_INPUT', 'Enter the 6-digit OTP.');
@@ -240,8 +407,24 @@ export class SupabaseHostelDropService {
         'OTP challenge not found for this phone number. Request a new OTP.'
       );
     }
+    if (
+      requestedRoom &&
+      challenge.room_number &&
+      challenge.room_number.trim().toLowerCase() !==
+        requestedRoom.trim().toLowerCase()
+    ) {
+      throw new EngineError(
+        'INVALID_CREDENTIALS',
+        'Room number does not match the OTP request.'
+      );
+    }
+    const resolvedRoom = requestedRoom ?? challenge.room_number ?? null;
     if (challenge.verified_at) {
-      return { phone_number: phoneNumber, verified_at: challenge.verified_at };
+      return {
+        phone_number: phoneNumber,
+        room_number: resolvedRoom,
+        verified_at: challenge.verified_at,
+      };
     }
     if (new Date(challenge.expires_at).getTime() <= Date.now()) {
       throw new EngineError(
@@ -257,11 +440,18 @@ export class SupabaseHostelDropService {
     }
 
     if (!verifyPin(otp, challenge.otp_hash)) {
+      const nextAttempts = challenge.attempts + 1;
       await supabase
         .from('phone_otp_challenges')
-        .update({ attempts: challenge.attempts + 1 })
+        .update({ attempts: nextAttempts })
         .eq('id', challenge.id);
-      throw new EngineError('INVALID_CREDENTIALS', 'Incorrect OTP code.');
+      const remaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+      throw new EngineError(
+        'INVALID_CREDENTIALS',
+        remaining > 0
+          ? `Incorrect OTP code (${remaining} attempt${remaining === 1 ? '' : 's'} left).`
+          : 'Too many wrong OTP attempts. Request a new OTP.'
+      );
     }
 
     const verifiedAt = new Date().toISOString();
@@ -270,16 +460,30 @@ export class SupabaseHostelDropService {
       .update({ verified_at: verifiedAt })
       .eq('id', challenge.id);
 
-    return { phone_number: phoneNumber, verified_at: verifiedAt };
+    return {
+      phone_number: phoneNumber,
+      room_number: resolvedRoom,
+      verified_at: verifiedAt,
+    };
   }
 
   async registerBuyerWithPhone(input: {
     phone_number: string;
+    room_number?: string;
+    display_name?: string;
     preferred_device_id?: string;
   }): Promise<ConsumerDevice> {
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const roomNumber = input.room_number?.trim()
+      ? normalizeRoomNumber(input.room_number)
+      : null;
+    const displayName = input.display_name?.trim() || null;
     const nowIso = new Date().toISOString();
     const supabase = getSupabaseAdminClient();
+
+    if (roomNumber) {
+      await this.assertRoomAvailableForPhone(roomNumber, phoneNumber);
+    }
 
     const { data: byPhone, error: phoneErr } = await supabase
       .from('consumer_devices')
@@ -290,14 +494,38 @@ export class SupabaseHostelDropService {
 
     if (byPhone) {
       const existing = byPhone as ConsumerDevice;
-      if (!existing.phone_verified_at) {
+      if (
+        roomNumber &&
+        existing.room_number &&
+        existing.room_number.trim().toLowerCase() !==
+          roomNumber.trim().toLowerCase()
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Wrong room number — your account is already registered to Room ${existing.room_number}. Please coordinate with Admin (customer service) to change rooms.`
+        );
+      }
+      const patch: Partial<ConsumerDevice> = {};
+      if (!existing.phone_verified_at) patch.phone_verified_at = nowIso;
+      if (roomNumber && roomNumber !== existing.room_number) {
+        patch.room_number = roomNumber;
+      }
+      if (displayName && displayName !== existing.display_name) {
+        patch.display_name = displayName;
+      }
+      if (Object.keys(patch).length > 0) {
         const { data: updated, error: updErr } = await supabase
           .from('consumer_devices')
-          .update({ phone_verified_at: nowIso })
+          .update(patch)
           .eq('device_id', existing.device_id)
           .select('*')
           .single();
-        if (updErr) throw new Error(updErr.message);
+        if (updErr) {
+          if (updErr.code === '23505') {
+            throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+          }
+          throw new Error(updErr.message);
+        }
         return updated as ConsumerDevice;
       }
       return existing;
@@ -314,11 +542,21 @@ export class SupabaseHostelDropService {
     if (byDevice) {
       const { data: updated, error: updErr } = await supabase
         .from('consumer_devices')
-        .update({ phone_number: phoneNumber, phone_verified_at: nowIso })
+        .update({
+          phone_number: phoneNumber,
+          phone_verified_at: nowIso,
+          ...(roomNumber ? { room_number: roomNumber } : {}),
+          ...(displayName ? { display_name: displayName } : {}),
+        })
         .eq('device_id', targetId)
         .select('*')
         .single();
-      if (updErr) throw new Error(updErr.message);
+      if (updErr) {
+        if (updErr.code === '23505') {
+          throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+        }
+        throw new Error(updErr.message);
+      }
       return updated as ConsumerDevice;
     }
 
@@ -326,6 +564,8 @@ export class SupabaseHostelDropService {
       .from('consumer_devices')
       .insert({
         device_id: targetId,
+        room_number: roomNumber,
+        display_name: displayName,
         phone_number: phoneNumber,
         phone_verified_at: nowIso,
         is_blocked: false,
@@ -333,7 +573,12 @@ export class SupabaseHostelDropService {
       })
       .select('*')
       .single();
-    if (insErr) throw new Error(insErr.message);
+    if (insErr) {
+      if (insErr.code === '23505') {
+        throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+      }
+      throw new Error(insErr.message);
+    }
     return inserted as ConsumerDevice;
   }
 
@@ -351,18 +596,127 @@ export class SupabaseHostelDropService {
     active_order: BuyerOrderView | null;
     recent_orders: BuyerOrderView[];
     reward_claims: RewardClaim[];
+    spin_settings: SpinRewardSettings;
+    spin_claims: SpinRewardClaim[];
   }> {
     const supabase = getSupabaseAdminClient();
-    const { data, error } = await supabase.rpc('get_buyer_dashboard', {
-      p_device_id: deviceId,
-    });
+    const [{ data, error }, spinSettings, spinClaims] = await Promise.all([
+      supabase.rpc('get_buyer_dashboard', {
+        p_device_id: deviceId,
+      }),
+      this.getSpinRewardSettings(),
+      this.listSpinRewardClaims(deviceId),
+    ]);
     if (error) mapRpcError(error);
-    return data as {
+    const base = data as {
       consumer: ConsumerDevice;
       active_order: BuyerOrderView | null;
       recent_orders: BuyerOrderView[];
       reward_claims: RewardClaim[];
     };
+    return {
+      ...base,
+      spin_settings: spinSettings,
+      spin_claims: spinClaims,
+    };
+  }
+
+  async getSpinRewardSettings(): Promise<SpinRewardSettings> {
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase
+      .from('spin_reward_settings')
+      .select('reward_title, reward_description, win_probability_pct, updated_at')
+      .eq('id', 'default')
+      .maybeSingle();
+
+    if (error || !data) {
+      return {
+        reward_title: DEFAULT_SPIN_REWARD_TITLE,
+        reward_description: DEFAULT_SPIN_REWARD_DESCRIPTION,
+        win_probability_pct: DEFAULT_SPIN_WIN_PROBABILITY_PCT,
+        updated_at: new Date().toISOString(),
+      };
+    }
+    return data as SpinRewardSettings;
+  }
+
+  async updateSpinRewardSettings(input: {
+    reward_title: string;
+    reward_description?: string;
+    win_probability_pct: number;
+  }): Promise<SpinRewardSettings> {
+    const rewardTitle = input.reward_title.trim();
+    if (!rewardTitle) {
+      throw new EngineError('INVALID_INPUT', 'Reward title is required.');
+    }
+    const rewardDescription = (input.reward_description ?? '').trim();
+    const pct = Number(input.win_probability_pct);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Win probability percentage must be between 0 and 100.'
+      );
+    }
+    const cleanPct = Math.round(pct);
+    const nowIso = new Date().toISOString();
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase
+      .from('spin_reward_settings')
+      .upsert(
+        {
+          id: 'default',
+          reward_title: rewardTitle,
+          reward_description: rewardDescription,
+          win_probability_pct: cleanPct,
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' }
+      )
+      .select('reward_title, reward_description, win_probability_pct, updated_at')
+      .single();
+    if (error) throw new Error(error.message);
+    return data as SpinRewardSettings;
+  }
+
+  private async listSpinRewardClaims(
+    deviceId?: string
+  ): Promise<SpinRewardClaim[]> {
+    const supabase = getSupabaseAdminClient();
+    let query = supabase
+      .from('spin_reward_claims')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (deviceId) {
+      query = query.eq('device_id', deviceId);
+    }
+    const { data, error } = await query;
+    if (error) return [];
+    return (data ?? []) as SpinRewardClaim[];
+  }
+
+  async spinStreakWheel(deviceId: string): Promise<SpinWheelResult> {
+    const supabase = getSupabaseAdminClient();
+    const rollPct = randomInt(0, 10_000) / 100;
+    const { data, error } = await supabase.rpc('spin_streak_wheel', {
+      p_device_id: deviceId,
+      p_roll_pct: rollPct,
+    });
+    if (error) mapRpcError(error);
+    return data as SpinWheelResult;
+  }
+
+  async fulfillSpinRewardClaim(claimId: string): Promise<SpinRewardClaim> {
+    const cleanId = claimId.trim();
+    if (!cleanId) {
+      throw new EngineError('INVALID_INPUT', 'claim_id is required.');
+    }
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase.rpc('admin_fulfill_spin_reward', {
+      p_claim_id: cleanId,
+    });
+    if (error) mapRpcError(error);
+    return data as SpinRewardClaim;
   }
 
   async placeOrder(input: PlaceOrderInput): Promise<BuyerOrderView> {
@@ -517,47 +871,133 @@ export class SupabaseHostelDropService {
 
   async registerRetailer(input: {
     room_number: string;
-    seller_name: string;
+    seller_name?: string;
     upi_id: string;
-    pin: string;
+    pin?: string;
     phone_number?: string;
     offers_delivery?: boolean;
   }): Promise<PublicRetailerView> {
-    const roomNumber = input.room_number.trim();
-    const sellerName = input.seller_name.trim();
+    const roomNumber = normalizeRoomNumber(input.room_number);
+    const sellerName = input.seller_name?.trim() || `Room ${roomNumber}`;
     const upiId = input.upi_id.trim();
-    const pin = input.pin.trim();
+    const pin = input.pin?.trim() ?? '';
     const phoneNumber = input.phone_number?.trim()
       ? normalizePhoneNumber(input.phone_number)
       : null;
 
-    if (!roomNumber) {
-      throw new EngineError('INVALID_INPUT', 'Room number is required.');
-    }
-    if (!sellerName) {
-      throw new EngineError('INVALID_INPUT', 'Seller name is required.');
-    }
     if (!upiId || !upiId.includes('@')) {
       throw new EngineError(
         'INVALID_INPUT',
         'A valid UPI ID (e.g. name@upi) is required.'
       );
     }
-    if (!/^\d{4}$/.test(pin)) {
+    if (pin && !/^\d{4}$/.test(pin)) {
       throw new EngineError('INVALID_INPUT', 'PIN must be exactly 4 digits.');
     }
+    if (!pin && !phoneNumber) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Either a verified phone number or a 4-digit PIN is required.'
+      );
+    }
+
+    await this.assertRoomAvailableForPhone(roomNumber, null);
 
     const supabase = getSupabaseAdminClient();
     const { data, error } = await supabase.rpc('register_retailer', {
       p_room_number: roomNumber,
       p_seller_name: sellerName,
       p_upi_id: upiId,
-      p_pin_hash: hashPin(pin),
+      p_pin_hash: hashPin(pin || generateId('otp_only')),
       p_offers_delivery: Boolean(input.offers_delivery),
       p_phone_number: phoneNumber,
     });
     if (error) mapRpcError(error);
     return data as PublicRetailerView;
+  }
+
+  async authenticateRetailerByPhoneAndRoom(
+    rawRoomNumber: string,
+    rawPhoneNumber: string
+  ): Promise<PublicRetailerView> {
+    const roomNumber = normalizeRoomNumber(rawRoomNumber);
+    const phoneNumber = normalizePhoneNumber(rawPhoneNumber);
+    const supabase = getSupabaseAdminClient();
+
+    const { data: row, error } = await supabase
+      .from('retailers')
+      .select('*')
+      .ilike('room_number', roomNumber)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+
+    const retailer = row as Retailer | null;
+    if (!retailer) {
+      throw new EngineError(
+        'RETAILER_NOT_FOUND',
+        `Room ${roomNumber} is not registered yet. Use Create Seller Account.`
+      );
+    }
+    if (retailer.phone_number && retailer.phone_number !== phoneNumber) {
+      throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+    }
+
+    if (!retailer.phone_number) {
+      const { data: otherPhoneOwner, error: phoneErr } = await supabase
+        .from('retailers')
+        .select('room_number')
+        .eq('phone_number', phoneNumber)
+        .maybeSingle();
+      if (phoneErr) throw new Error(phoneErr.message);
+      if (
+        otherPhoneOwner &&
+        otherPhoneOwner.room_number !== retailer.room_number
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Phone number ${phoneNumber} is already registered to Room ${otherPhoneOwner.room_number}.`
+        );
+      }
+
+      const { error: bindErr } = await supabase
+        .from('retailers')
+        .update({
+          phone_number: phoneNumber,
+          phone_verified_at: new Date().toISOString(),
+        })
+        .eq('room_number', retailer.room_number);
+      if (bindErr) throw new Error(bindErr.message);
+    }
+
+    return this.heartbeatRetailer(retailer.room_number);
+  }
+
+  async enterRegisteredRetailerByRoom(
+    rawRoomNumber: string
+  ): Promise<PublicRetailerView> {
+    const roomNumber = normalizeRoomNumber(rawRoomNumber);
+    const supabase = getSupabaseAdminClient();
+    const { data: row, error } = await supabase
+      .from('retailers')
+      .select('room_number')
+      .ilike('room_number', roomNumber)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!row) {
+      const { data: conOwner } = await supabase
+        .from('consumer_devices')
+        .select('device_id')
+        .ilike('room_number', roomNumber)
+        .maybeSingle();
+      if (conOwner) {
+        throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+      }
+      throw new EngineError(
+        'RETAILER_NOT_FOUND',
+        `Room ${roomNumber} is not registered yet. Use Create Seller Account.`
+      );
+    }
+    return this.heartbeatRetailer((row as { room_number: string }).room_number);
   }
 
   async authenticateRetailer(
@@ -741,6 +1181,112 @@ export class SupabaseHostelDropService {
     };
   }
 
+  async listSmsSenderNumbers(): Promise<SmsSenderNumber[]> {
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase
+      .from('sms_sender_numbers')
+      .select('*')
+      .order('is_active', { ascending: false })
+      .order('created_at', { ascending: true });
+    if (error) throw new Error(error.message);
+
+    const rows = (data ?? []) as SmsSenderNumber[];
+    if (rows.length > 0) {
+      return rows;
+    }
+
+    const seeded = createInitialSmsSenderNumbers(new Date().toISOString());
+    if (seeded.length > 0) {
+      const { error: insErr } = await supabase
+        .from('sms_sender_numbers')
+        .upsert(seeded, { onConflict: 'phone_number' });
+      if (!insErr) return seeded;
+    }
+    return seeded;
+  }
+
+  async getActiveSmsSenderNumber(): Promise<SmsSenderNumber | null> {
+    const list = await this.listSmsSenderNumbers();
+    return list.find((s) => s.is_active) ?? list[0] ?? null;
+  }
+
+  async addSmsSenderNumber(input: {
+    phone_number: string;
+    label?: string;
+    set_active?: boolean;
+  }): Promise<SmsSenderNumber[]> {
+    const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const label = input.label?.trim() || 'Admin Sender';
+    const existing = await this.listSmsSenderNumbers();
+    const shouldActivate = Boolean(input.set_active) || existing.length === 0;
+    const supabase = getSupabaseAdminClient();
+
+    if (shouldActivate) {
+      await supabase
+        .from('sms_sender_numbers')
+        .update({ is_active: false })
+        .eq('is_active', true);
+    }
+
+    const { error } = await supabase.from('sms_sender_numbers').upsert(
+      {
+        phone_number: phoneNumber,
+        label,
+        is_active: shouldActivate,
+        created_at: new Date().toISOString(),
+      },
+      { onConflict: 'phone_number' }
+    );
+    if (error) throw new Error(error.message);
+    return this.listSmsSenderNumbers();
+  }
+
+  async setActiveSmsSenderNumber(
+    phoneNumberRaw: string
+  ): Promise<SmsSenderNumber[]> {
+    const phoneNumber = normalizePhoneNumber(phoneNumberRaw);
+    const supabase = getSupabaseAdminClient();
+    const { error } = await supabase.rpc('admin_set_active_sms_sender', {
+      p_phone_number: phoneNumber,
+    });
+    if (error) mapRpcError(error);
+    return this.listSmsSenderNumbers();
+  }
+
+  async removeSmsSenderNumber(
+    phoneNumberRaw: string
+  ): Promise<SmsSenderNumber[]> {
+    const phoneNumber = normalizePhoneNumber(phoneNumberRaw);
+    const all = await this.listSmsSenderNumbers();
+    const target = all.find((s) => s.phone_number === phoneNumber);
+    if (!target) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        `Sender number '${phoneNumber}' not found.`
+      );
+    }
+    if (all.length <= 1) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'At least one admin SMS sender number must remain configured.'
+      );
+    }
+    const supabase = getSupabaseAdminClient();
+    const { error } = await supabase
+      .from('sms_sender_numbers')
+      .delete()
+      .eq('phone_number', phoneNumber);
+    if (error) throw new Error(error.message);
+
+    if (target.is_active) {
+      const next = all.find((s) => s.phone_number !== phoneNumber);
+      if (next) {
+        await this.setActiveSmsSenderNumber(next.phone_number);
+      }
+    }
+    return this.listSmsSenderNumbers();
+  }
+
   async getAdminDashboardData(): Promise<{
     retailers: AdminRetailerSummary[];
     consumers: ConsumerDevice[];
@@ -749,6 +1295,9 @@ export class SupabaseHostelDropService {
     refusal_logs: SellerRefusalLog[];
     products: Product[];
     reward_claims: RewardClaim[];
+    sms_sender_numbers: SmsSenderNumber[];
+    spin_settings: SpinRewardSettings;
+    spin_claims: SpinRewardClaim[];
   }> {
     await this.expireStaleOrders();
 
@@ -761,6 +1310,9 @@ export class SupabaseHostelDropService {
       { data: refusalLogs, error: refErr },
       { data: products, error: prodErr },
       { data: rewardClaims, error: claimErr },
+      smsSenderNumbers,
+      spinSettings,
+      spinClaims,
     ] = await Promise.all([
       supabase.from('retailers').select('*').order('room_number', { ascending: true }),
       supabase.from('consumer_devices').select('*'),
@@ -790,6 +1342,9 @@ export class SupabaseHostelDropService {
         .select('*')
         .order('created_at', { ascending: false })
         .limit(50),
+      this.listSmsSenderNumbers(),
+      this.getSpinRewardSettings(),
+      this.listSpinRewardClaims(),
     ]);
 
     if (retErr) throw new Error(retErr.message);
@@ -872,6 +1427,9 @@ export class SupabaseHostelDropService {
       refusal_logs: (refusalLogs ?? []) as SellerRefusalLog[],
       products: (products ?? []) as Product[],
       reward_claims: (rewardClaims ?? []) as RewardClaim[],
+      sms_sender_numbers: smsSenderNumbers,
+      spin_settings: spinSettings,
+      spin_claims: spinClaims,
     };
   }
 
@@ -968,6 +1526,40 @@ export class SupabaseHostelDropService {
       throw new EngineError('INVALID_INPUT', `Buyer '${deviceId}' not found.`);
     }
     return data as ConsumerDevice;
+  }
+
+  async adminReleaseConsumerRoom(deviceId: string): Promise<ConsumerDevice> {
+    const cleanId = deviceId.trim();
+    if (!cleanId) {
+      throw new EngineError('INVALID_INPUT', 'device_id is required.');
+    }
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase.rpc('admin_release_consumer_room', {
+      p_device_id: cleanId,
+    });
+    if (error) mapRpcError(error);
+    return data as ConsumerDevice;
+  }
+
+  async adminReassignRoom(
+    input: AdminReassignRoomInput
+  ): Promise<AdminReassignRoomResult> {
+    const targetId = input.target_id.trim();
+    if (!targetId) {
+      throw new EngineError('INVALID_INPUT', 'target_id is required.');
+    }
+    const newRoom = normalizeRoomNumber(input.new_room_number);
+    const supabase = getSupabaseAdminClient();
+    const { data, error } = await supabase.rpc('admin_reassign_room', {
+      p_target_type: input.target_type,
+      p_target_id: targetId,
+      p_new_room_number: newRoom,
+      p_release_conflicting_consumer: Boolean(
+        input.release_conflicting_consumer
+      ),
+    });
+    if (error) mapRpcError(error);
+    return data as AdminReassignRoomResult;
   }
 
   async clearOrderFlag(orderId: string): Promise<Order> {

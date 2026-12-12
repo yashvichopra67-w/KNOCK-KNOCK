@@ -1717,7 +1717,7 @@ BEGIN
     WHERE room_number = v_room
     FOR UPDATE
   ) THEN
-    RAISE EXCEPTION 'INVALID_INPUT: Room % already has a seller account. Use Sign In instead.', v_room
+    RAISE EXCEPTION 'INVALID_INPUT: Room number not available'
       USING ERRCODE = 'P0001';
   END IF;
 

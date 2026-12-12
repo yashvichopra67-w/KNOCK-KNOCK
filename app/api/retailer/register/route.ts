@@ -62,9 +62,10 @@ export async function POST(req: NextRequest) {
 
     const retailer = await engine.registerRetailer({
       room_number: String(body.room_number ?? ''),
-      seller_name: String(body.seller_name ?? ''),
+      seller_name:
+        typeof body.seller_name === 'string' ? body.seller_name : undefined,
       upi_id: String(body.upi_id ?? ''),
-      pin: String(body.pin ?? ''),
+      pin: typeof body.pin === 'string' ? body.pin : undefined,
       phone_number: verifiedPhone.phone_number,
       offers_delivery: Boolean(body.offers_delivery),
     });
@@ -74,8 +75,16 @@ export async function POST(req: NextRequest) {
     }
 
     const [sessionToken, realtimeToken] = await Promise.all([
-      signRetailerToken(retailer.room_number, RETAILER_SESSION_TTL_SECONDS),
-      signRetailerToken(retailer.room_number, RETAILER_REALTIME_TTL_SECONDS),
+      signRetailerToken(
+        retailer.room_number,
+        RETAILER_SESSION_TTL_SECONDS,
+        retailer.phone_number
+      ),
+      signRetailerToken(
+        retailer.room_number,
+        RETAILER_REALTIME_TTL_SECONDS,
+        retailer.phone_number
+      ),
     ]);
 
     const res = NextResponse.json(

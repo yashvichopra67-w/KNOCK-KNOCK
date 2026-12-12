@@ -49,6 +49,8 @@ export interface RetailerStock {
 
 export interface ConsumerDevice {
   device_id: string;
+  room_number?: string | null;
+  display_name?: string | null;
   phone_number?: string | null;
   phone_verified_at?: Timestamp | null;
   is_blocked?: boolean;
@@ -112,6 +114,8 @@ export interface SellerRefusalLog {
   id: string;
   retailer_room: string;
   order_id: string;
+  penalty_inr?: number;
+  reason?: 'out_of_stock' | 'not_responding';
   created_at: Timestamp;
 }
 
@@ -232,9 +236,69 @@ export interface PhoneOtpChallenge {
   id: string;
   role: 'buyer' | 'retailer';
   phone_number: string;
+  room_number?: string | null;
   otp_hash: string;
   attempts: number;
   expires_at: Timestamp;
   verified_at: Timestamp | null;
   created_at: Timestamp;
+}
+
+export interface SmsSenderNumber {
+  phone_number: string;
+  label: string;
+  is_active: boolean;
+  created_at: Timestamp;
+}
+
+export interface AdminReassignRoomInput {
+  target_type: 'retailer' | 'consumer';
+  target_id: string;
+  new_room_number: string;
+  release_conflicting_consumer?: boolean;
+}
+
+export interface AdminReassignRoomResult {
+  target_type: 'retailer' | 'consumer';
+  previous_room_number: string | null;
+  new_room_number: string;
+  released_consumer_device_id?: string | null;
+  retailer?: PublicRetailerView;
+  consumer?: ConsumerDevice;
+}
+
+export type SpinOutcome = 'win' | 'no_reward';
+
+export type SpinRewardClaimStatus = 'no_reward' | 'pending' | 'fulfilled';
+
+export interface SpinRewardSettings {
+  reward_title: string;
+  reward_description: string;
+  win_probability_pct: number;
+  updated_at: Timestamp;
+}
+
+export interface SpinRewardClaim {
+  id: string;
+  device_id: string;
+  consumer_room: string | null;
+  consumer_phone: string | null;
+  outcome: SpinOutcome;
+  reward_title: string;
+  reward_description: string;
+  win_probability_pct: number;
+  slice_index: number;
+  status: SpinRewardClaimStatus;
+  created_at: Timestamp;
+  fulfilled_at: Timestamp | null;
+}
+
+export interface SpinWheelResult {
+  outcome: SpinOutcome;
+  slice_index: number;
+  reward_title: string;
+  reward_description: string;
+  win_probability_pct: number;
+  spin_claim: SpinRewardClaim;
+  consumer: ConsumerDevice;
 }

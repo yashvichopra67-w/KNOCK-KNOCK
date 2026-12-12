@@ -81,6 +81,16 @@ async function main() {
     throw new Error(`Failed seeding stock: ${stockError.message}`);
   }
 
+  console.log(
+    `Seeding ${seed.smsSenderNumbers.length} sms_sender_numbers rows...`
+  );
+  const { error: smsError } = await supabase
+    .from('sms_sender_numbers')
+    .upsert(seed.smsSenderNumbers, { onConflict: 'phone_number' });
+  if (smsError) {
+    throw new Error(`Failed seeding sms_sender_numbers: ${smsError.message}`);
+  }
+
   // Ensure product-images storage bucket exists
   const { data: buckets } = await supabase.storage.listBuckets();
   const hasBucket = (buckets ?? []).some((b) => b.id === 'product-images');

@@ -1,3 +1,9 @@
+import {
+  DEFAULT_ADMIN_SMS_SENDERS,
+  DEFAULT_SPIN_REWARD_DESCRIPTION,
+  DEFAULT_SPIN_REWARD_TITLE,
+  DEFAULT_SPIN_WIN_PROBABILITY_PCT,
+} from './constants';
 import { EngineError } from './errors';
 import type {
   EngineRepository,
@@ -17,6 +23,9 @@ import type {
   RetailerStock,
   RewardClaim,
   SellerRefusalLog,
+  SmsSenderNumber,
+  SpinRewardClaim,
+  SpinRewardSettings,
 } from './types';
 
 function clone<T>(value: T): T {
@@ -38,6 +47,7 @@ export interface InMemoryInitialData {
   stock?: RetailerStock[];
   consumerDevices?: ConsumerDevice[];
   otpChallenges?: PhoneOtpChallenge[];
+  smsSenderNumbers?: SmsSenderNumber[];
   orders?: Order[];
   orderItems?: OrderItem[];
   orderSecrets?: OrderSecret[];
@@ -52,11 +62,19 @@ export class InMemoryRepository implements EngineRepository {
   private stock = new Map<string, RetailerStock>();
   private consumerDevices = new Map<string, ConsumerDevice>();
   private otpChallenges = new Map<string, PhoneOtpChallenge>();
+  private smsSenderNumbers = new Map<string, SmsSenderNumber>();
   private orders = new Map<string, Order>();
   private orderItems = new Map<string, OrderItem[]>();
   private orderSecrets = new Map<string, OrderSecret>();
   private sellerRefusalLogs: SellerRefusalLog[] = [];
   private rewardClaims = new Map<string, RewardClaim>();
+  private spinRewardSettings: SpinRewardSettings = {
+    reward_title: DEFAULT_SPIN_REWARD_TITLE,
+    reward_description: DEFAULT_SPIN_REWARD_DESCRIPTION,
+    win_probability_pct: DEFAULT_SPIN_WIN_PROBABILITY_PCT,
+    updated_at: new Date().toISOString(),
+  };
+  private spinRewardClaims = new Map<string, SpinRewardClaim>();
 
   private txQueue: Promise<void> = Promise.resolve();
 
@@ -90,6 +108,21 @@ export class InMemoryRepository implements EngineRepository {
       for (const ch of initial.otpChallenges) {
         this.otpChallenges.set(ch.id, clone(ch));
       }
+    }
+    if (initial?.smsSenderNumbers && initial.smsSenderNumbers.length > 0) {
+      for (const sender of initial.smsSenderNumbers) {
+        this.smsSenderNumbers.set(sender.phone_number, clone(sender));
+      }
+    } else {
+      const nowIso = new Date().toISOString();
+      DEFAULT_ADMIN_SMS_SENDERS.forEach((entry, idx) => {
+        this.smsSenderNumbers.set(entry.phone_number, {
+          phone_number: entry.phone_number,
+          label: entry.label,
+          is_active: idx === 0,
+          created_at: nowIso,
+        });
+      });
     }
     if (initial?.orders) {
       for (const o of initial.orders) {
@@ -154,8 +187,15 @@ export class InMemoryRepository implements EngineRepository {
   }
 
   async getRetailerByRoom(roomNumber: string): Promise<Retailer | null> {
-    const found = this.retailers.get(roomNumber);
-    return found ? clone(found) : null;
+    const direct = this.retailers.get(roomNumber);
+    if (direct) return clone(direct);
+    const target = roomNumber.trim().toLowerCase();
+    for (const r of this.retailers.values()) {
+      if (r.room_number.trim().toLowerCase() === target) {
+        return clone(r);
+      }
+    }
+    return null;
   }
 
   async getRetailerByPhone(phoneNumber: string): Promise<Retailer | null> {
@@ -171,6 +211,95 @@ export class InMemoryRepository implements EngineRepository {
     const saved = clone(retailer);
     this.retailers.set(saved.room_number, saved);
     return clone(saved);
+  }
+
+  async reassignRetailerRoom(
+    oldRoom: string,
+    newRoom: string
+  ): Promise<Retailer> {
+    const existing = this.retailers.get(oldRoom);
+    if (!existing) {
+      throw new EngineError(
+        'RETAILER_NOT_FOUND',
+        `Retailer room ${oldRoom} not found.`
+      );
+    }
+
+    const updatedRetailer: Retailer = clone({
+      ...existing,
+      room_number: newRoom,
+    });
+    if (oldRoom !== newRoom) {
+      this.retailers.delete(oldRoom);
+    }
+    this.retailers.set(newRoom, updatedRetailer);
+
+    const cred = this.credentials.get(oldRoom);
+    if (cred) {
+      if (oldRoom !== newRoom) {
+        this.credentials.delete(oldRoom);
+      }
+      this.credentials.set(newRoom, {
+        ...clone(cred),
+        room_number: newRoom,
+      });
+    }
+
+    if (oldRoom !== newRoom) {
+      const movedStock: RetailerStock[] = [];
+      for (const [key, entry] of this.stock.entries()) {
+        if (entry.retailer_room === oldRoom) {
+          this.stock.delete(key);
+          movedStock.push({ ...clone(entry), retailer_room: newRoom });
+        }
+      }
+      for (const entry of movedStock) {
+        this.stock.set(stockKey(newRoom, entry.product_id), entry);
+      }
+
+      for (const [orderId, order] of this.orders.entries()) {
+        if (order.retailer_room === oldRoom) {
+          this.orders.set(orderId, { ...clone(order), retailer_room: newRoom });
+        }
+      }
+
+      this.sellerRefusalLogs = this.sellerRefusalLogs.map((log) =>
+        log.retailer_room === oldRoom
+          ? { ...clone(log), retailer_room: newRoom }
+          : log
+      );
+
+      for (const [claimId, claim] of this.rewardClaims.entries()) {
+        if (claim.assigned_retailer_room === oldRoom) {
+          this.rewardClaims.set(claimId, {
+            ...clone(claim),
+            assigned_retailer_room: newRoom,
+          });
+        }
+      }
+
+      for (const [productId, product] of this.products.entries()) {
+        if (product.created_by_room === oldRoom) {
+          this.products.set(productId, {
+            ...clone(product),
+            created_by_room: newRoom,
+          });
+        }
+      }
+
+      for (const [deviceId, consumer] of this.consumerDevices.entries()) {
+        if (consumer.recent_seller_rooms.includes(oldRoom)) {
+          this.consumerDevices.set(deviceId, {
+            ...clone(consumer),
+            recent_seller_rooms: consumer.recent_seller_rooms.map((r) =>
+              r === oldRoom ? newRoom : r
+            ),
+          });
+        }
+      }
+    }
+
+    return clone(updatedRetailer);
   }
 
   async getRetailerCredential(
@@ -289,6 +418,17 @@ export class InMemoryRepository implements EngineRepository {
     return null;
   }
 
+  async getConsumerByRoom(roomNumber: string): Promise<ConsumerDevice | null> {
+    const target = roomNumber.trim().toLowerCase();
+    if (!target) return null;
+    for (const d of this.consumerDevices.values()) {
+      if (d.room_number && d.room_number.trim().toLowerCase() === target) {
+        return clone(d);
+      }
+    }
+    return null;
+  }
+
   async upsertConsumerDevice(
     device: ConsumerDevice
   ): Promise<ConsumerDevice> {
@@ -312,12 +452,87 @@ export class InMemoryRepository implements EngineRepository {
     return found ? clone(found) : null;
   }
 
+  async getLatestOtpChallenge(
+    role: 'buyer' | 'retailer',
+    phoneNumber: string
+  ): Promise<PhoneOtpChallenge | null> {
+    let latest: PhoneOtpChallenge | null = null;
+    let latestMs = -Infinity;
+    for (const ch of this.otpChallenges.values()) {
+      if (ch.role !== role || ch.phone_number !== phoneNumber) continue;
+      const ms = new Date(ch.created_at).getTime();
+      if (ms > latestMs) {
+        latestMs = ms;
+        latest = ch;
+      }
+    }
+    return latest ? clone(latest) : null;
+  }
+
   async updateOtpChallenge(
     challenge: PhoneOtpChallenge
   ): Promise<PhoneOtpChallenge> {
     const saved = clone(challenge);
     this.otpChallenges.set(saved.id, saved);
     return clone(saved);
+  }
+
+  async listSmsSenderNumbers(): Promise<SmsSenderNumber[]> {
+    return Array.from(this.smsSenderNumbers.values())
+      .sort((a, b) => Number(b.is_active) - Number(a.is_active) || a.created_at.localeCompare(b.created_at))
+      .map(clone);
+  }
+
+  async upsertSmsSenderNumber(sender: SmsSenderNumber): Promise<SmsSenderNumber> {
+    const saved = clone(sender);
+    if (saved.is_active) {
+      for (const existing of this.smsSenderNumbers.values()) {
+        existing.is_active = false;
+      }
+    }
+    this.smsSenderNumbers.set(saved.phone_number, saved);
+    return clone(saved);
+  }
+
+  async setActiveSmsSenderNumber(
+    phoneNumber: string
+  ): Promise<SmsSenderNumber[]> {
+    const target = this.smsSenderNumbers.get(phoneNumber);
+    if (!target) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        `Sender number '${phoneNumber}' not found.`
+      );
+    }
+    for (const existing of this.smsSenderNumbers.values()) {
+      existing.is_active = existing.phone_number === phoneNumber;
+    }
+    return this.listSmsSenderNumbers();
+  }
+
+  async deleteSmsSenderNumber(
+    phoneNumber: string
+  ): Promise<SmsSenderNumber[]> {
+    const target = this.smsSenderNumbers.get(phoneNumber);
+    if (!target) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        `Sender number '${phoneNumber}' not found.`
+      );
+    }
+    if (this.smsSenderNumbers.size <= 1) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'At least one admin SMS sender number must remain configured.'
+      );
+    }
+    const wasActive = target.is_active;
+    this.smsSenderNumbers.delete(phoneNumber);
+    if (wasActive) {
+      const first = Array.from(this.smsSenderNumbers.values())[0];
+      if (first) first.is_active = true;
+    }
+    return this.listSmsSenderNumbers();
   }
 
   async getOrderById(orderId: string): Promise<Order | null> {
@@ -447,5 +662,41 @@ export class InMemoryRepository implements EngineRepository {
 
   async updateRewardClaim(claim: RewardClaim): Promise<void> {
     this.rewardClaims.set(claim.id, clone(claim));
+  }
+
+  async getSpinRewardSettings(): Promise<SpinRewardSettings> {
+    return clone(this.spinRewardSettings);
+  }
+
+  async upsertSpinRewardSettings(
+    settings: SpinRewardSettings
+  ): Promise<SpinRewardSettings> {
+    this.spinRewardSettings = clone(settings);
+    return clone(this.spinRewardSettings);
+  }
+
+  async createSpinRewardClaim(claim: SpinRewardClaim): Promise<void> {
+    this.spinRewardClaims.set(claim.id, clone(claim));
+  }
+
+  async getSpinRewardClaimById(
+    claimId: string
+  ): Promise<SpinRewardClaim | null> {
+    const found = this.spinRewardClaims.get(claimId);
+    return found ? clone(found) : null;
+  }
+
+  async listSpinRewardClaims(deviceId?: string): Promise<SpinRewardClaim[]> {
+    return Array.from(this.spinRewardClaims.values())
+      .filter((c) => (deviceId !== undefined ? c.device_id === deviceId : true))
+      .sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      )
+      .map(clone);
+  }
+
+  async updateSpinRewardClaim(claim: SpinRewardClaim): Promise<void> {
+    this.spinRewardClaims.set(claim.id, clone(claim));
   }
 }

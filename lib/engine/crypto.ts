@@ -23,6 +23,14 @@ export function generateOtpCode(): string {
   return String(randomInt(100000, 1000000));
 }
 
+export function normalizeRoomNumber(raw: string): string {
+  const normalized = raw.trim().replace(/\s+/g, ' ').toUpperCase();
+  if (!normalized) {
+    throw new EngineError('INVALID_INPUT', 'Room number is required.');
+  }
+  return normalized;
+}
+
 export function normalizePhoneNumber(raw: string): string {
   const cleaned = raw.replace(/[\s\-().]/g, '').trim();
   if (/^\d{10}$/.test(cleaned)) {

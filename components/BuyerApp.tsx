@@ -10,18 +10,23 @@ import type {
   DeliveryType,
   ProductCategory,
   RewardClaim,
-  RewardGiftType,
   RoutingDiagnostics,
+  SpinRewardClaim,
+  SpinRewardSettings,
+  SpinWheelResult,
 } from '@/lib/engine/types';
 import {
   BUYER_NOT_RESPONDING_FALLBACK_MS,
   BUYER_RECEIVED_FALLBACK_MS,
+  DEFAULT_SPIN_REWARD_DESCRIPTION,
+  DEFAULT_SPIN_REWARD_TITLE,
   STREAK_REWARD_THRESHOLD,
   STRIKE_WINDOW_MS,
 } from '@/lib/engine/constants';
 import { formatCountdown, formatISTDateTime } from '@/lib/format';
 import { Masthead } from './Masthead';
 import { ProductTile } from './ProductTile';
+import { SpinWheelModal } from './SpinWheelModal';
 
 const DEVICE_STORAGE_KEY = 'hosteldrop_device_id';
 const ROOM_STORAGE_KEY = 'hosteldrop_saved_room';
@@ -58,11 +63,14 @@ export function BuyerApp() {
   const [loaded, setLoaded] = useState(false);
 
   const [isBuyerAuthenticated, setIsBuyerAuthenticated] = useState(false);
+  const [buyerRoomInput, setBuyerRoomInput] = useState('');
+  const [buyerNameInput, setBuyerNameInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [otpInput, setOtpInput] = useState('');
   const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
   const [otpNormalizedPhone, setOtpNormalizedPhone] = useState('');
-  const [devOtpHint, setDevOtpHint] = useState<string | null>(null);
+  const [otpNormalizedRoom, setOtpNormalizedRoom] = useState('');
+  const [resendAtMs, setResendAtMs] = useState<number>(0);
   const [otpBusy, setOtpBusy] = useState(false);
   const [authMsg, setAuthMsg] = useState<{
     type: 'error' | 'success' | 'info';
@@ -73,6 +81,14 @@ export function BuyerApp() {
   const [activeOrder, setActiveOrder] = useState<BuyerOrderView | null>(null);
   const [recentOrders, setRecentOrders] = useState<BuyerOrderView[]>([]);
   const [rewardClaims, setRewardClaims] = useState<RewardClaim[]>([]);
+  const [spinSettings, setSpinSettings] = useState<SpinRewardSettings>({
+    reward_title: DEFAULT_SPIN_REWARD_TITLE,
+    reward_description: DEFAULT_SPIN_REWARD_DESCRIPTION,
+    win_probability_pct: 10,
+    updated_at: '',
+  });
+  const [spinClaims, setSpinClaims] = useState<SpinRewardClaim[]>([]);
+  const [spinModalOpen, setSpinModalOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [category, setCategory] = useState<'all' | ProductCategory>('all');
@@ -97,6 +113,7 @@ export function BuyerApp() {
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
 
   const roomInputRef = useRef<HTMLInputElement | null>(null);
+  const otpRoomInputRef = useRef<HTMLInputElement | null>(null);
   const candidateTokenRef = useRef<string | null>(null);
   const bundleReqSeqRef = useRef(0);
 
@@ -146,11 +163,22 @@ export function BuyerApp() {
         );
         setDeviceId(buyerJson.consumer.device_id);
       }
+      if (buyerJson.consumer?.room_number) {
+        window.localStorage.setItem(
+          ROOM_STORAGE_KEY,
+          buyerJson.consumer.room_number
+        );
+        setSavedRoom(buyerJson.consumer.room_number);
+      }
       setIsBuyerAuthenticated(Boolean(buyerJson.authenticated));
       setConsumer(buyerJson.consumer ?? null);
       setActiveOrder(buyerJson.active_order ?? null);
       setRecentOrders(buyerJson.recent_orders ?? []);
       setRewardClaims(buyerJson.reward_claims ?? []);
+      if (buyerJson.spin_settings) {
+        setSpinSettings(buyerJson.spin_settings);
+      }
+      setSpinClaims(buyerJson.spin_claims ?? []);
     }
     setLoaded(true);
   }, []);
@@ -246,8 +274,9 @@ export function BuyerApp() {
     return () => controller.abort();
   }, [bagEntriesKey, bundleContextKey, deliveryType, savedRoom, deviceId]);
 
-  const handleRequestBuyerOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleRequestBuyerOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!buyerRoomInput.trim() || !phoneInput.trim()) return;
     setOtpBusy(true);
     setAuthMsg(null);
     try {
@@ -256,20 +285,30 @@ export function BuyerApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           role: 'buyer',
+          room_number: buyerRoomInput.trim(),
           phone_number: phoneInput.trim(),
+          mode: 'signin',
         }),
       });
       const json = await res.json();
       if (!res.ok) {
+        if (typeof json.retry_after_seconds === 'number') {
+          setResendAtMs(Date.now() + json.retry_after_seconds * 1000);
+        }
         setAuthMsg({ type: 'error', text: json.error ?? 'Failed to send OTP.' });
         return;
       }
       setOtpChallengeId(json.challenge_id);
       setOtpNormalizedPhone(json.phone_number);
-      setDevOtpHint(json.dev_otp ?? null);
+      setOtpNormalizedRoom(json.room_number ?? buyerRoomInput.trim());
+      if (json.resend_available_at) {
+        setResendAtMs(new Date(json.resend_available_at).getTime());
+      } else {
+        setResendAtMs(Date.now() + 60_000);
+      }
       setAuthMsg({
         type: 'info',
-        text: `OTP sent to ${json.phone_number}. Verify once to stay logged in permanently.`,
+        text: `6-digit OTP sent via SMS to ${json.phone_number}${json.sender_number ? ` (from ${json.sender_number})` : ''}. Valid for 10 minutes.`,
       });
     } finally {
       setOtpBusy(false);
@@ -287,7 +326,9 @@ export function BuyerApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           challenge_id: otpChallengeId,
+          room_number: otpNormalizedRoom || buyerRoomInput.trim(),
           phone_number: otpNormalizedPhone || phoneInput.trim(),
+          name: buyerNameInput.trim() || undefined,
           otp: otpInput.trim(),
           preferred_device_id: deviceId || undefined,
         }),
@@ -301,11 +342,14 @@ export function BuyerApp() {
         window.localStorage.setItem(DEVICE_STORAGE_KEY, json.consumer.device_id);
         setDeviceId(json.consumer.device_id);
       }
+      if (json.consumer?.room_number) {
+        window.localStorage.setItem(ROOM_STORAGE_KEY, json.consumer.room_number);
+        setSavedRoom(json.consumer.room_number);
+      }
       setIsBuyerAuthenticated(true);
       setConsumer(json.consumer);
       setOtpChallengeId(null);
       setOtpInput('');
-      setDevOtpHint(null);
       setAuthMsg(null);
       await refreshData(json.consumer.device_id);
     } finally {
@@ -322,9 +366,14 @@ export function BuyerApp() {
     setDeliveryType(next);
     setBanner(null);
     if (next === 'delivery') {
-      setRoomPromptOpen(true);
-      if (!savedRoom.trim()) {
-        setTimeout(() => roomInputRef.current?.focus(), 50);
+      if (!isBuyerAuthenticated || !consumer?.room_number?.trim()) {
+        setBanner({
+          type: 'info',
+          text: 'Room-to-Room Service requires logging in with your room number first. Verify your room & mobile above before proceeding.',
+        });
+        setTimeout(() => otpRoomInputRef.current?.focus(), 60);
+      } else {
+        setRoomPromptOpen(true);
       }
     }
   };
@@ -405,22 +454,30 @@ export function BuyerApp() {
       ? consumer.strikes_count
       : 0;
 
+  const hasLoggedInRoomSession = Boolean(
+    isBuyerAuthenticated && consumer?.room_number?.trim()
+  );
+
+  const requiresBuyerLogin =
+    deliveryType === 'delivery' && !hasLoggedInRoomSession;
+
   const isOrderingLocked =
     Boolean(activeOrder) ||
     isConsumerFrozen ||
     isConsumerBlocked ||
-    !isBuyerAuthenticated;
+    requiresBuyerLogin;
 
   const updateBagQty = (
     productId: string,
     delta: number,
     maxAllowed: number
   ) => {
-    if (!isBuyerAuthenticated) {
+    if (requiresBuyerLogin) {
       setBanner({
         type: 'error',
-        text: 'Please verify your phone number with OTP above once before adding items.',
+        text: 'Room-to-Room Service requires logging in with your room number first (above), or switch to Go and Pick Up (no login needed).',
       });
+      setTimeout(() => otpRoomInputRef.current?.focus(), 60);
       return;
     }
     if (isOrderingLocked) return;
@@ -459,13 +516,14 @@ export function BuyerApp() {
 
   const handlePlaceOrder = async () => {
     if (!deviceId || bagItems.length === 0 || isOrderingLocked) return;
-    if (deliveryType === 'delivery' && !savedRoom.trim()) {
-      setRoomPromptOpen(true);
+    const effectiveDeliveryRoom =
+      consumer?.room_number?.trim() || savedRoom.trim();
+    if (deliveryType === 'delivery' && !effectiveDeliveryRoom) {
       setBanner({
         type: 'info',
-        text: 'Enter your room number above for Room Delivery before placing your order.',
+        text: 'Room-to-Room Service requires logging in with your room number above first.',
       });
-      setTimeout(() => roomInputRef.current?.focus(), 50);
+      setTimeout(() => otpRoomInputRef.current?.focus(), 60);
       return;
     }
 
@@ -478,7 +536,10 @@ export function BuyerApp() {
         body: JSON.stringify({
           device_id: deviceId,
           delivery_type: deliveryType,
-          consumer_room: savedRoom.trim() || null,
+          consumer_room:
+            deliveryType === 'delivery'
+              ? effectiveDeliveryRoom
+              : savedRoom.trim() || null,
           candidate_token: candidateToken,
           items: bagItems.map((b) => ({
             product_id: b.product.id,
@@ -573,28 +634,17 @@ export function BuyerApp() {
     }
   };
 
-  const handleClaimReward = async (giftType: RewardGiftType) => {
-    if (!deviceId) return;
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await fetch('/api/rewards/claim', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ device_id: deviceId, gift_type: giftType }),
-      });
-      const json = await res.json();
-      if (!res.ok) {
-        setBanner({ type: 'error', text: json.error ?? 'Claim failed.' });
-        return;
-      }
-      setBanner({
-        type: 'success',
-        text: `Reward claimed (${giftType})! Pick it up at Room ${json.claim.assigned_retailer_room}.`,
-      });
+  const handleSpinComplete = async (result: SpinWheelResult) => {
+    setConsumer(result.consumer);
+    setBanner({
+      type: result.outcome === 'win' ? 'success' : 'info',
+      text:
+        result.outcome === 'win'
+          ? `Reward Won: ${result.reward_title}! Logged for Admin fulfillment.`
+          : 'No reward on this spin — better luck next time! Keep ordering to build your next 20-order streak.',
+    });
+    if (deviceId) {
       await refreshData(deviceId);
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -668,62 +718,94 @@ export function BuyerApp() {
           activeOrder ? 'pb-72' : bagCount > 0 ? 'pb-36' : 'pb-12'
         }`}
       >
-        {/* One-Time Phone & OTP Registration Card */}
-        {loaded && !isBuyerAuthenticated && (
+        {/* One-Time Phone & Room Login Verification Card (Room-to-Room Service Only — Go & Pick Up needs no login) */}
+        {loaded && requiresBuyerLogin && (
           <section className="rounded-2xl border-2 border-[#0C831F] bg-[var(--hd-surface)] p-4 shadow-sm dark:border-[#06B6D4]">
-            <div className="flex items-start justify-between gap-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <span className="inline-flex items-center rounded-full bg-[#0C831F] px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-white dark:bg-[#06B6D4] dark:text-[#0B1120]">
-                  One-Time Phone Verification
+                  Room Login Required • Room-to-Room Service
                 </span>
                 <h1 className="mt-1.5 text-base font-black">
-                  Verify Your Phone Once to Order
+                  Log In With Your Room Number &amp; Mobile OTP
                 </h1>
                 <p className="mt-0.5 text-xs text-[var(--hd-text-secondary)]">
-                  Verify your mobile number once via OTP. You&apos;ll stay logged in
-                  permanently without ever re-verifying.
+                  Required for Room-to-Room Service (+₹5). Each room belongs to
+                  one account — or switch to Go and Pick Up with zero login.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={() => selectFulfillment('pickup')}
+                className="shrink-0 rounded-xl border border-[#0C831F] bg-[#0C831F]/10 px-3 py-1.5 text-[11px] font-extrabold text-[#0C831F] transition hover:opacity-85 dark:border-[#06B6D4] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]"
+              >
+                Use Go and Pick Up (No Login)
+              </button>
             </div>
 
             {authMsg && (
-              <p
+              <div
                 className={`mt-3 rounded-xl border p-2.5 text-xs font-semibold ${
                   authMsg.type === 'error'
                     ? 'border-red-400/50 bg-[var(--hd-danger-soft)] text-red-700 dark:text-red-300'
                     : 'border-emerald-400/50 bg-[var(--hd-success-soft)] text-emerald-800 dark:text-cyan-200'
                 }`}
               >
-                {authMsg.text}
-              </p>
-            )}
-
-            {devOtpHint && (
-              <div className="mt-2 rounded-xl border border-amber-400/60 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-bold text-amber-900 dark:text-amber-200">
-                Demo OTP Code: <code className="font-mono text-sm">{devOtpHint}</code>
+                <p>{authMsg.text}</p>
+                {authMsg.type === 'error' &&
+                  /room|admin|available|in use|registered/i.test(authMsg.text) && (
+                    <p className="mt-1 text-[11px] font-bold opacity-90">
+                      Room taken or entered the wrong room number? Coordinate
+                      with Admin (customer service) to release or reassign the
+                      room.
+                    </p>
+                  )}
               </div>
             )}
 
             {!otpChallengeId ? (
               <form
                 onSubmit={handleRequestBuyerOtp}
-                className="mt-3 flex flex-wrap gap-2"
+                className="mt-3 space-y-2.5"
               >
-                <input
-                  type="tel"
-                  required
-                  inputMode="tel"
-                  placeholder="10-digit mobile number (e.g. 9876543210)"
-                  value={phoneInput}
-                  onChange={(e) => setPhoneInput(e.target.value)}
-                  className="min-w-[200px] flex-1 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-                />
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <input
+                    ref={otpRoomInputRef}
+                    type="text"
+                    required
+                    placeholder="Room No. (e.g. 611)"
+                    aria-label="Room Number"
+                    value={buyerRoomInput}
+                    onChange={(e) => setBuyerRoomInput(e.target.value)}
+                    className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  />
+                  <input
+                    type="tel"
+                    required
+                    inputMode="tel"
+                    placeholder="Mobile No. (e.g. 9876543210)"
+                    aria-label="Mobile Number"
+                    value={phoneInput}
+                    onChange={(e) => setPhoneInput(e.target.value)}
+                    className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Name (optional)"
+                    aria-label="Name (optional)"
+                    value={buyerNameInput}
+                    onChange={(e) => setBuyerNameInput(e.target.value)}
+                    className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-sm font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  />
+                </div>
                 <button
                   type="submit"
-                  disabled={otpBusy || !phoneInput.trim()}
+                  disabled={
+                    otpBusy || !buyerRoomInput.trim() || !phoneInput.trim()
+                  }
                   className="rounded-xl bg-[#0C831F] px-4 py-2 text-xs font-extrabold text-white transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                 >
-                  {otpBusy ? 'Sending...' : 'Send OTP'}
+                  {otpBusy ? 'Sending SMS...' : 'Send 6-Digit SMS OTP'}
                 </button>
               </form>
             ) : (
@@ -752,15 +834,25 @@ export function BuyerApp() {
                 </button>
                 <button
                   type="button"
+                  disabled={otpBusy || (nowMs > 0 && resendAtMs > nowMs)}
+                  onClick={() => void handleRequestBuyerOtp()}
+                  className="rounded-xl border border-[var(--hd-border)] px-3 py-2 text-xs font-bold text-[var(--hd-text)] disabled:opacity-50"
+                >
+                  {nowMs > 0 && resendAtMs > nowMs
+                    ? `Resend in ${Math.ceil((resendAtMs - nowMs) / 1000)}s`
+                    : 'Resend OTP'}
+                </button>
+                <button
+                  type="button"
                   disabled={otpBusy}
                   onClick={() => {
                     setOtpChallengeId(null);
                     setOtpInput('');
-                    setDevOtpHint(null);
+                    setResendAtMs(0);
                   }}
                   className="rounded-xl border border-[var(--hd-border)] px-3 py-2 text-xs font-bold text-[var(--hd-text-secondary)]"
                 >
-                  Change Number
+                  Change Room / Phone
                 </button>
               </form>
             )}
@@ -768,15 +860,21 @@ export function BuyerApp() {
         )}
 
         {loaded && isBuyerAuthenticated && consumer?.phone_number && (
-          <div className="flex items-center justify-between rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-3.5 py-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-3.5 py-2 text-[11px]">
             <span className="font-bold text-[var(--hd-text-secondary)]">
-              Logged in permanently as{' '}
+              Verified:{' '}
+              {consumer.room_number && (
+                <strong className="text-[var(--hd-text)]">
+                  Room {consumer.room_number} •{' '}
+                </strong>
+              )}
               <strong className="font-mono text-[var(--hd-text)]">
                 {consumer.phone_number}
               </strong>
+              {consumer.display_name ? ` (${consumer.display_name})` : ''}
             </span>
             <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800 dark:bg-cyan-500/20 dark:text-cyan-300">
-              Verified Once
+              SMS Verified
             </span>
           </div>
         )}
@@ -830,27 +928,43 @@ export function BuyerApp() {
           </section>
         )}
 
-        {/* Streak Card */}
+        {/* Streak Spin Card */}
         <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
-          <div className="flex items-center justify-between gap-3">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
               <p className="text-xs font-bold uppercase tracking-wider text-[var(--hd-text-secondary)]">
-                20-Order Streak Reward
+                20-Order Streak Spin Wheel
               </p>
               <p className="mt-0.5 text-sm font-bold">
                 {streakCount >= STREAK_REWARD_THRESHOLD
-                  ? 'Free Chocopie or Tedhe Medhe unlocked!'
-                  : `${STREAK_REWARD_THRESHOLD - streakCount} more completed order(s) for a free Chocopie or Tedhe Medhe`}
+                  ? `Spin unlocked! Chance to win: ${spinSettings.reward_title}`
+                  : `${STREAK_REWARD_THRESHOLD - streakCount} more completed order(s) to unlock Spin (${spinSettings.reward_title})`}
               </p>
             </div>
-            <div className="shrink-0 rounded-xl bg-[#F8CB46]/25 px-3 py-1.5 text-right dark:bg-[#F59E0B]/20">
-              <p className="text-lg font-black leading-none text-[#1C1C1C] dark:text-[#F59E0B]">
-                {streakCount}
-                <span className="text-xs font-bold text-[var(--hd-text-secondary)]">
-                  {' '}
-                  / {STREAK_REWARD_THRESHOLD}
-                </span>
-              </p>
+            <div className="flex items-center gap-2">
+              <div className="shrink-0 rounded-xl bg-[#F8CB46]/25 px-3 py-1.5 text-right dark:bg-[#F59E0B]/20">
+                <p className="text-lg font-black leading-none text-[#1C1C1C] dark:text-[#F59E0B]">
+                  {streakCount}
+                  <span className="text-xs font-bold text-[var(--hd-text-secondary)]">
+                    {' '}
+                    / {STREAK_REWARD_THRESHOLD}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busy || streakCount < STREAK_REWARD_THRESHOLD || !deviceId}
+                onClick={() => setSpinModalOpen(true)}
+                className={`shrink-0 rounded-xl px-4 py-2 text-xs font-black transition active:scale-95 ${
+                  streakCount >= STREAK_REWARD_THRESHOLD
+                    ? 'bg-[#0C831F] text-white shadow-sm hover:opacity-95 dark:bg-[#06B6D4] dark:text-[#0B1120]'
+                    : 'border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)] opacity-75'
+                }`}
+              >
+                {streakCount >= STREAK_REWARD_THRESHOLD
+                  ? '🎡 Spin'
+                  : `🔒 Spin (${streakCount}/${STREAK_REWARD_THRESHOLD})`}
+              </button>
             </div>
           </div>
 
@@ -871,29 +985,38 @@ export function BuyerApp() {
             </span>
           </div>
 
-          {streakCount >= STREAK_REWARD_THRESHOLD && (
-            <div className="mt-3 rounded-xl border border-[#F8CB46] bg-[#F8CB46]/15 p-3 dark:border-[#F59E0B]/50 dark:bg-[#F59E0B]/10">
-              <p className="text-xs font-bold">
-                Claim Gift — pick your free item:
+          {spinClaims.length > 0 && (
+            <div className="mt-3 space-y-1.5 border-t border-[var(--hd-border)] pt-2.5">
+              <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--hd-text-secondary)]">
+                Recent Streak Spins
               </p>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleClaimReward('Chocopie')}
-                  className="rounded-xl bg-[#0C831F] px-3 py-2 text-xs font-bold text-white transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+              {spinClaims.slice(0, 3).map((spin) => (
+                <div
+                  key={spin.id}
+                  className="flex items-center justify-between rounded-lg bg-[var(--hd-surface-muted)] px-2.5 py-1.5 text-xs"
                 >
-                  🥧 Claim Chocopie
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleClaimReward('Tedhe Medhe')}
-                  className="rounded-xl bg-[#0C831F] px-3 py-2 text-xs font-bold text-white transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
-                >
-                  🌶️ Claim Tedhe Medhe
-                </button>
-              </div>
+                  <span>
+                    {spin.outcome === 'win' ? (
+                      <>
+                        🏆 Won <strong>{spin.reward_title}</strong>
+                      </>
+                    ) : (
+                      'Spin result: No Reward'
+                    )}
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                      spin.status === 'fulfilled'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-cyan-500/20 dark:text-cyan-300'
+                        : spin.status === 'pending'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                          : 'bg-[var(--hd-surface)] text-[var(--hd-text-secondary)]'
+                    }`}
+                  >
+                    {spin.status === 'no_reward' ? 'no reward' : spin.status}
+                  </span>
+                </div>
+              ))}
             </div>
           )}
 
@@ -938,7 +1061,7 @@ export function BuyerApp() {
                   : 'text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)]'
               }`}
             >
-              Self-Pickup (₹0)
+              Go and Pick Up • Self-Pickup (₹0)
             </button>
             <button
               type="button"
@@ -949,41 +1072,70 @@ export function BuyerApp() {
                   : 'text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)]'
               }`}
             >
-              Room Delivery (+₹5)
+              Room-to-Room Service (+₹5)
             </button>
           </div>
 
-          {(deliveryType === 'delivery' || roomPromptOpen || savedRoom) && (
+          {deliveryType === 'pickup' && !hasLoggedInRoomSession && (
+            <p className="mt-2.5 text-[11px] font-semibold text-[#0C831F] dark:text-[#06B6D4]">
+              No login required for Go and Pick Up — browse, add items, place
+              your order, and complete handover directly.
+            </p>
+          )}
+
+          {deliveryType === 'delivery' ? (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/60 px-3 py-2">
               <div className="min-w-0 flex-1">
-                <label
-                  htmlFor="buyer-room-input"
-                  className="block text-[11px] font-bold text-[var(--hd-text)]"
-                >
-                  {deliveryType === 'delivery'
-                    ? 'Enter your room number for delivery (saved locally only)'
-                    : 'Your Room (saved locally — never self-routed)'}
-                </label>
-                {deliveryType === 'delivery' &&
-                  loaded &&
-                  deliverySellersCount === 0 && (
-                    <p className="text-[11px] text-[var(--hd-amber)]">
-                      No online seller currently offers room delivery — switch to
-                      Self-Pickup or try again shortly.
+                {hasLoggedInRoomSession ? (
+                  <>
+                    <p className="text-[11px] font-bold text-[var(--hd-text)]">
+                      Logged in for Room-to-Room Service: Room{' '}
+                      <span className="font-mono font-black text-[#0C831F] dark:text-[#06B6D4]">
+                        {consumer?.room_number}
+                      </span>
                     </p>
-                  )}
+                    <p className="text-[10px] text-[var(--hd-text-secondary)]">
+                      Wrong room number? Coordinate with Admin (customer
+                      service) to reassign your room.
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                    Room-to-Room Service requires logging in with your room
+                    number above first.
+                  </p>
+                )}
+                {loaded && deliverySellersCount === 0 && (
+                  <p className="mt-0.5 text-[11px] text-[var(--hd-amber)]">
+                    No online seller currently offers Room-to-Room delivery —
+                    switch to Go and Pick Up or try again shortly.
+                  </p>
+                )}
               </div>
-              <input
-                ref={roomInputRef}
-                id="buyer-room-input"
-                type="text"
-                inputMode="text"
-                placeholder="e.g. 505"
-                value={savedRoom}
-                onChange={(e) => handleRoomChange(e.target.value)}
-                className="w-28 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-1.5 text-sm font-bold text-[var(--hd-text)] outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-              />
             </div>
+          ) : (
+            (roomPromptOpen || savedRoom) && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/60 px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <label
+                    htmlFor="buyer-room-input"
+                    className="block text-[11px] font-bold text-[var(--hd-text)]"
+                  >
+                    Your Room (saved locally — never self-routed)
+                  </label>
+                </div>
+                <input
+                  ref={roomInputRef}
+                  id="buyer-room-input"
+                  type="text"
+                  inputMode="text"
+                  placeholder="e.g. 505"
+                  value={savedRoom}
+                  onChange={(e) => handleRoomChange(e.target.value)}
+                  className="w-28 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-1.5 text-sm font-bold text-[var(--hd-text)] outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                />
+              </div>
+            )
           )}
         </section>
 
@@ -1350,7 +1502,7 @@ export function BuyerApp() {
                           ? 'Busy'
                           : !available
                             ? 'Out'
-                            : !isBuyerAuthenticated
+                            : requiresBuyerLogin
                               ? 'Verify'
                               : activeOrder
                                 ? 'Locked'
@@ -1441,7 +1593,11 @@ export function BuyerApp() {
                   onClick={handlePlaceOrder}
                   className="rounded-xl bg-[#0C831F] px-5 py-2.5 text-sm font-extrabold text-white shadow-sm transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                 >
-                  {busy ? 'Placing Order...' : 'Place Order'}
+                  {busy
+                    ? 'Placing Order...'
+                    : requiresBuyerLogin
+                      ? 'Verify Above'
+                      : 'Place Order'}
                 </button>
               </div>
               <p className="mt-1.5 text-[11px] text-[var(--hd-text-secondary)]">
@@ -1647,6 +1803,15 @@ export function BuyerApp() {
           </div>
         </section>
       )}
+      <SpinWheelModal
+        open={spinModalOpen}
+        deviceId={deviceId}
+        streakCount={streakCount}
+        rewardTitle={spinSettings.reward_title}
+        rewardDescription={spinSettings.reward_description}
+        onClose={() => setSpinModalOpen(false)}
+        onSpinComplete={handleSpinComplete}
+      />
     </div>
   );
 }

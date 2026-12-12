@@ -1,5 +1,6 @@
 import { createInitialProducts } from './catalog';
-import { hashPin } from './crypto';
+import { DEFAULT_ADMIN_SMS_SENDERS } from './constants';
+import { hashPin, normalizePhoneNumber } from './crypto';
 import {
   InMemoryRepository,
 } from './in-memory-repository';
@@ -7,6 +8,7 @@ import type {
   Retailer,
   RetailerCredential,
   RetailerStock,
+  SmsSenderNumber,
 } from './types';
 
 export interface DemoRetailerSeedSpec {
@@ -115,6 +117,57 @@ export interface DemoSeedData {
   retailers: Retailer[];
   credentials: RetailerCredential[];
   stock: RetailerStock[];
+  smsSenderNumbers: SmsSenderNumber[];
+}
+
+export function createInitialSmsSenderNumbers(
+  nowIso: string = new Date().toISOString()
+): SmsSenderNumber[] {
+  const configured = new Map<string, string>();
+  const envFrom = process.env.TWILIO_FROM_NUMBER?.trim();
+  if (envFrom) {
+    try {
+      configured.set(normalizePhoneNumber(envFrom), 'Twilio Configured Sender');
+    } catch {
+      configured.set(envFrom, 'Twilio Configured Sender');
+    }
+  }
+  const envList = process.env.ADMIN_SMS_SENDER_NUMBERS?.trim();
+  if (envList) {
+    envList
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .forEach((raw, idx) => {
+        try {
+          const norm = normalizePhoneNumber(raw);
+          if (!configured.has(norm)) {
+            configured.set(norm, `Admin Sender ${idx + 1}`);
+          }
+        } catch {
+          if (!configured.has(raw)) {
+            configured.set(raw, `Admin Sender ${idx + 1}`);
+          }
+        }
+      });
+  }
+  if (configured.size === 0) {
+    for (const entry of DEFAULT_ADMIN_SMS_SENDERS) {
+      configured.set(entry.phone_number, entry.label);
+    }
+  }
+
+  let idx = 0;
+  return Array.from(configured.entries()).map(([phone_number, label]) => {
+    const row: SmsSenderNumber = {
+      phone_number,
+      label,
+      is_active: idx === 0,
+      created_at: nowIso,
+    };
+    idx += 1;
+    return row;
+  });
 }
 
 export function createDemoSeedData(
@@ -169,6 +222,7 @@ export function createDemoSeedData(
     retailers,
     credentials,
     stock,
+    smsSenderNumbers: createInitialSmsSenderNumbers(nowIso),
   };
 }
 

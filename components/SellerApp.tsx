@@ -10,6 +10,8 @@ import type {
 } from '@/lib/engine/types';
 import type { SellerProductView } from '@/lib/engine/engine';
 import {
+  RETAILER_FREEZE_DUES_THRESHOLD_INR,
+  RETAILER_OUT_OF_STOCK_PENALTY_INR,
   SELLER_ALERT_CHIME_DURATION_MS,
   WEEKLY_KHATA_CYCLE_DAYS,
 } from '@/lib/engine/constants';
@@ -68,7 +70,15 @@ function playNotificationChime(ctx: AudioContext | null) {
 
 export function SellerApp() {
   const [authTab, setAuthTab] = useState<'signin' | 'register'>('signin');
+  const [loginMethod, setLoginMethod] = useState<'room' | 'otp' | 'pin'>('room');
   const [roomInput, setRoomInput] = useState('');
+  const [loginPhoneInput, setLoginPhoneInput] = useState('');
+  const [loginOtpInput, setLoginOtpInput] = useState('');
+  const [loginOtpChallengeId, setLoginOtpChallengeId] = useState<string | null>(
+    null
+  );
+  const [loginOtpNormalizedPhone, setLoginOtpNormalizedPhone] = useState('');
+  const [loginOtpResendAtMs, setLoginOtpResendAtMs] = useState(0);
   const [pinInput, setPinInput] = useState('');
   const [regRoom, setRegRoom] = useState('');
   const [regName, setRegName] = useState('');
@@ -79,7 +89,7 @@ export function SellerApp() {
     null
   );
   const [regOtpNormalizedPhone, setRegOtpNormalizedPhone] = useState('');
-  const [regDevOtpHint, setRegDevOtpHint] = useState<string | null>(null);
+  const [regResendAtMs, setRegResendAtMs] = useState(0);
   const [regPin, setRegPin] = useState('');
   const [regOffersDelivery, setRegOffersDelivery] = useState(false);
 
@@ -213,7 +223,7 @@ export function SellerApp() {
         ? `/api/seller?room_number=${encodeURIComponent(room)}`
         : '/api/seller';
       const res = await fetch(url, { cache: 'no-store' });
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
         window.localStorage.removeItem(SELLER_ROOM_STORAGE_KEY);
         setLoggedInRoom(null);
         setRealtimeToken(null);
@@ -436,6 +446,132 @@ export function SellerApp() {
     };
   }, []);
 
+  const handleRequestLoginOtp = async () => {
+    if (!roomInput.trim() || !loginPhoneInput.trim()) return;
+    unlockAudio();
+    setOtpBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch('/api/auth/otp/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          role: 'retailer',
+          mode: 'signin',
+          room_number: roomInput.trim(),
+          phone_number: loginPhoneInput.trim(),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        if (typeof json.retry_after_seconds === 'number') {
+          setLoginOtpResendAtMs(
+            Date.now() + json.retry_after_seconds * 1000
+          );
+        }
+        setMessage({ type: 'error', text: json.error ?? 'Failed to send OTP.' });
+        return;
+      }
+      setLoginOtpChallengeId(json.challenge_id);
+      setLoginOtpNormalizedPhone(json.phone_number);
+      if (json.resend_available_at) {
+        setLoginOtpResendAtMs(new Date(json.resend_available_at).getTime());
+      }
+      setMessage({
+        type: 'info',
+        text: `6-digit SMS OTP sent to ${json.phone_number} from ${json.sender_number ?? 'HostelDrop SMS'} for Room ${json.room_number}.`,
+      });
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const handleVerifyLoginOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginOtpChallengeId) return;
+    unlockAudio();
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch('/api/retailer/auth/verify-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challenge_id: loginOtpChallengeId,
+          room_number: roomInput.trim(),
+          phone_number: loginOtpNormalizedPhone || loginPhoneInput.trim(),
+          otp: loginOtpInput.trim(),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: 'error',
+          text: json.error ?? 'OTP verification failed.',
+        });
+        return;
+      }
+      const room = json.retailer.room_number as string;
+      window.localStorage.setItem(SELLER_ROOM_STORAGE_KEY, room);
+      rememberSellerOnDevice(room, json.retailer.seller_name as string);
+      setLoggedInRoom(room);
+      setRealtimeToken(
+        typeof json.realtime_token === 'string' ? json.realtime_token : null
+      );
+      setLoginOtpInput('');
+      setLoginOtpChallengeId(null);
+      upiDirtyRef.current = false;
+      setStockDrafts({});
+      setPriceDrafts({});
+      lastAlertedOrderIdRef.current = null;
+      await loadDashboard(room);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const enterByRegisteredRoom = async (rawRoom: string) => {
+    const targetRoom = rawRoom.trim();
+    if (!targetRoom) return;
+    unlockAudio();
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await fetch('/api/retailer/room-entry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room_number: targetRoom }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setMessage({
+          type: 'error',
+          text: json.error ?? 'Room entry failed.',
+        });
+        return;
+      }
+      const room = json.retailer.room_number as string;
+      window.localStorage.setItem(SELLER_ROOM_STORAGE_KEY, room);
+      rememberSellerOnDevice(room, json.retailer.seller_name as string);
+      setLoggedInRoom(room);
+      setRealtimeToken(
+        typeof json.realtime_token === 'string' ? json.realtime_token : null
+      );
+      upiDirtyRef.current = false;
+      setStockDrafts({});
+      setPriceDrafts({});
+      lastAlertedOrderIdRef.current = null;
+      await loadDashboard(room);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRoomEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await enterByRegisteredRoom(roomInput);
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     unlockAudio();
@@ -473,7 +609,7 @@ export function SellerApp() {
   };
 
   const handleRequestRegOtp = async () => {
-    if (!regPhone.trim()) return;
+    if (!regPhone.trim() || !regRoom.trim()) return;
     setOtpBusy(true);
     setMessage(null);
     try {
@@ -482,20 +618,27 @@ export function SellerApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           role: 'retailer',
+          mode: 'register',
+          room_number: regRoom.trim(),
           phone_number: regPhone.trim(),
         }),
       });
       const json = await res.json();
       if (!res.ok) {
+        if (typeof json.retry_after_seconds === 'number') {
+          setRegResendAtMs(Date.now() + json.retry_after_seconds * 1000);
+        }
         setMessage({ type: 'error', text: json.error ?? 'Failed to send OTP.' });
         return;
       }
       setRegOtpChallengeId(json.challenge_id);
       setRegOtpNormalizedPhone(json.phone_number);
-      setRegDevOtpHint(json.dev_otp ?? null);
+      if (json.resend_available_at) {
+        setRegResendAtMs(new Date(json.resend_available_at).getTime());
+      }
       setMessage({
         type: 'info',
-        text: `OTP sent to ${json.phone_number}. Enter it below to verify your phone once.`,
+        text: `OTP sent via SMS to ${json.phone_number} from ${json.sender_number ?? 'HostelDrop SMS'} for Room ${json.room_number}.`,
       });
     } finally {
       setOtpBusy(false);
@@ -513,9 +656,9 @@ export function SellerApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           room_number: regRoom.trim(),
-          seller_name: regName.trim(),
+          seller_name: regName.trim() || undefined,
           upi_id: regUpi.trim(),
-          pin: regPin.trim(),
+          pin: regPin.trim() || undefined,
           phone_number: regOtpNormalizedPhone || regPhone.trim(),
           otp: regOtp.trim(),
           otp_challenge_id: regOtpChallengeId,
@@ -546,7 +689,7 @@ export function SellerApp() {
       setRegPhone('');
       setRegOtp('');
       setRegOtpChallengeId(null);
-      setRegDevOtpHint(null);
+      setRegResendAtMs(0);
       setRegPin('');
       setRegOffersDelivery(false);
       lastAlertedOrderIdRef.current = null;
@@ -863,14 +1006,30 @@ export function SellerApp() {
         setMessage({ type: 'error', text: json.error ?? 'Action failed.' });
         return;
       }
-      setMessage({
-        type: 'info',
-        text: wasPending
-          ? 'Buy request declined and stock restored.'
-          : json.rerouted_order
-            ? `Order refused; ordered item stock zeroed and rerouted to Room ${json.rerouted_order.order.retailer_room}.`
-            : 'Order refused; ordered item stock zeroed.',
-      });
+      if (wasPending) {
+        setMessage({
+          type: 'info',
+          text: 'Buy request declined and stock restored.',
+        });
+      } else {
+        const penalty =
+          typeof json.penalty_applied_inr === 'number'
+            ? json.penalty_applied_inr
+            : RETAILER_OUT_OF_STOCK_PENALTY_INR;
+        const duesText = json.retailer
+          ? ` Updated Khata — Dues: ₹${json.retailer.unpaid_dues_inr}, Credit: ₹${json.retailer.credit_balance_inr}.`
+          : '';
+        const freezeText = json.retailer?.is_frozen
+          ? ` Store frozen (dues ≥ ₹${RETAILER_FREEZE_DUES_THRESHOLD_INR}) until settled in /admin.`
+          : '';
+        const rerouteText = json.rerouted_order
+          ? ` Order rerouted to Room ${json.rerouted_order.order.retailer_room}.`
+          : ' Ordered stock set to 0.';
+        setMessage({
+          type: 'info',
+          text: `₹${penalty} out-of-stock penalty charged (₹0 commission).${rerouteText}${duesText}${freezeText}`,
+        });
+      }
       setStockDrafts({});
       await loadDashboard(loggedInRoom);
     } finally {
@@ -1012,24 +1171,79 @@ export function SellerApp() {
             </div>
 
             {message && (
-              <p
+              <div
                 className={`mt-3 rounded-xl border p-2.5 text-xs font-semibold ${
                   message.type === 'error'
                     ? 'border-red-400/50 bg-[var(--hd-danger-soft)] text-red-700 dark:text-red-300'
                     : 'border-emerald-400/50 bg-[var(--hd-success-soft)] text-emerald-800 dark:text-cyan-200'
                 }`}
               >
-                {message.text}
-              </p>
+                <p>{message.text}</p>
+                {message.type === 'error' &&
+                  /room|admin|available|in use|registered/i.test(message.text) && (
+                    <p className="mt-1 text-[11px] font-bold opacity-90">
+                      Room taken or entered the wrong room number? Coordinate
+                      with Admin (customer service) on{' '}
+                      <span className="underline">/admin</span> to release or
+                      reassign the room.
+                    </p>
+                  )}
+              </div>
             )}
 
             {authTab === 'signin' ? (
               <>
-                <h1 className="mt-4 text-xl font-black">Retailer Room Sign In</h1>
+                <h1 className="mt-4 text-xl font-black">Retailer / Wholesaler Room Entry</h1>
                 <p className="mt-1 text-xs text-[var(--hd-text-secondary)]">
-                  Sign in with your room number (or phone) and 4-digit PIN. Once
-                  signed in, you stay logged in permanently.
+                  Already registered? Enter your Room Number to continue
+                  directly (or use SMS OTP / 4-digit PIN). Once signed in, you
+                  stay logged in permanently.
                 </p>
+
+                <div className="mt-3 grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--hd-surface-muted)] p-1 text-xs font-extrabold">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginMethod('room');
+                      setMessage(null);
+                    }}
+                    className={`rounded-lg py-1.5 transition ${
+                      loginMethod === 'room'
+                        ? 'bg-[var(--hd-surface)] text-[var(--hd-text)] shadow-sm'
+                        : 'text-[var(--hd-text-secondary)]'
+                    }`}
+                  >
+                    Room Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginMethod('otp');
+                      setMessage(null);
+                    }}
+                    className={`rounded-lg py-1.5 transition ${
+                      loginMethod === 'otp'
+                        ? 'bg-[var(--hd-surface)] text-[var(--hd-text)] shadow-sm'
+                        : 'text-[var(--hd-text-secondary)]'
+                    }`}
+                  >
+                    SMS OTP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginMethod('pin');
+                      setMessage(null);
+                    }}
+                    className={`rounded-lg py-1.5 transition ${
+                      loginMethod === 'pin'
+                        ? 'bg-[var(--hd-surface)] text-[var(--hd-text)] shadow-sm'
+                        : 'text-[var(--hd-text-secondary)]'
+                    }`}
+                  >
+                    4-Digit PIN
+                  </button>
+                </div>
 
                 {recentSellers.length > 0 && (
                   <div className="mt-3 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/70 p-2.5">
@@ -1050,12 +1264,17 @@ export function SellerApp() {
                         <button
                           key={entry.room_number}
                           type="button"
+                          disabled={busy}
                           onClick={() => {
                             setRoomInput(entry.room_number);
                             setPinInput('');
-                            setTimeout(() => pinInputRef.current?.focus(), 20);
+                            if (loginMethod === 'room') {
+                              void enterByRegisteredRoom(entry.room_number);
+                            } else if (loginMethod === 'pin') {
+                              setTimeout(() => pinInputRef.current?.focus(), 20);
+                            }
                           }}
-                          className="rounded-lg border border-[#0C831F]/30 bg-[var(--hd-surface)] px-2.5 py-1 text-[11px] font-extrabold text-[#0C831F] transition hover:opacity-85 dark:border-[#06B6D4]/40 dark:text-[#06B6D4]"
+                          className="rounded-lg border border-[#0C831F]/30 bg-[var(--hd-surface)] px-2.5 py-1 text-[11px] font-extrabold text-[#0C831F] transition hover:opacity-85 disabled:opacity-50 dark:border-[#06B6D4]/40 dark:text-[#06B6D4]"
                         >
                           Room {entry.room_number} ({entry.seller_name})
                         </button>
@@ -1064,78 +1283,228 @@ export function SellerApp() {
                   </div>
                 )}
 
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  {[
-                    { room: '101', pin: '1111', label: '101 (Aarav)' },
-                    { room: '204', pin: '2222', label: '204 (Kabir)' },
-                    { room: '308', pin: '3333', label: '308 (Meera)' },
-                    { room: '412', pin: '4444', label: '412 (Weekly Frozen)' },
-                  ].map((demo) => (
-                    <button
-                      key={demo.room}
-                      type="button"
-                      onClick={() => {
-                        setRoomInput(demo.room);
-                        setPinInput(demo.pin);
-                      }}
-                      className="rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-2 py-1 text-[11px] font-semibold text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)]"
-                    >
-                      Demo {demo.label}
-                    </button>
-                  ))}
-                </div>
+                {loginMethod === 'room' ? (
+                  <>
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {[
+                        { room: '101', label: '101 (Aarav)' },
+                        { room: '204', label: '204 (Kabir)' },
+                        { room: '308', label: '308 (Meera)' },
+                        { room: '412', label: '412 (Weekly Frozen)' },
+                      ].map((demo) => (
+                        <button
+                          key={demo.room}
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setRoomInput(demo.room);
+                            void enterByRegisteredRoom(demo.room);
+                          }}
+                          className="rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-2 py-1 text-[11px] font-semibold text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)] disabled:opacity-50"
+                        >
+                          Room {demo.label}
+                        </button>
+                      ))}
+                    </div>
 
-                <form onSubmit={handleLogin} className="mt-4 space-y-3">
-                  <div>
-                    <label
-                      htmlFor="retailer-room"
-                      className="block text-xs font-bold text-[var(--hd-text-secondary)]"
-                    >
-                      Room Number or Phone
-                    </label>
-                    <input
-                      id="retailer-room"
-                      type="text"
-                      required
-                      placeholder="e.g. 101"
-                      value={roomInput}
-                      onChange={(e) => setRoomInput(e.target.value)}
-                      className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-                    />
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="retailer-pin"
-                      className="block text-xs font-bold text-[var(--hd-text-secondary)]"
-                    >
-                      4-Digit PIN
-                    </label>
-                    <input
-                      ref={pinInputRef}
-                      id="retailer-pin"
-                      type="password"
-                      required
-                      inputMode="numeric"
-                      pattern="[0-9]{4}"
-                      maxLength={4}
-                      placeholder="••••"
-                      value={pinInput}
-                      onChange={(e) =>
-                        setPinInput(
-                          e.target.value.replace(/\D/g, '').slice(0, 4)
-                        )
+                    <form onSubmit={handleRoomEntry} className="mt-4 space-y-3">
+                      <div>
+                        <label
+                          htmlFor="retailer-room-only"
+                          className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                        >
+                          Registered Room Number
+                        </label>
+                        <input
+                          id="retailer-room-only"
+                          type="text"
+                          required
+                          placeholder="e.g. 101"
+                          value={roomInput}
+                          onChange={(e) => setRoomInput(e.target.value)}
+                          className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy || !roomInput.trim()}
+                        className="w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                      >
+                        {busy ? 'Opening Room...' : 'Continue with Room Number'}
+                      </button>
+                    </form>
+                  </>
+                ) : loginMethod === 'otp' ? (
+                  <form onSubmit={handleVerifyLoginOtp} className="mt-4 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="retailer-otp-room"
+                        className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                      >
+                        Room Number (Primary Identity)
+                      </label>
+                      <input
+                        id="retailer-otp-room"
+                        type="text"
+                        required
+                        placeholder="e.g. 101"
+                        value={roomInput}
+                        onChange={(e) => setRoomInput(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="retailer-otp-phone"
+                        className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                      >
+                        Registered Mobile Number
+                      </label>
+                      <div className="mt-1 flex gap-2">
+                        <input
+                          id="retailer-otp-phone"
+                          type="tel"
+                          required
+                          placeholder="e.g. 9876543210"
+                          value={loginPhoneInput}
+                          onChange={(e) => setLoginPhoneInput(e.target.value)}
+                          className="flex-1 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            otpBusy ||
+                            !roomInput.trim() ||
+                            !loginPhoneInput.trim() ||
+                            loginOtpResendAtMs > nowMs
+                          }
+                          onClick={handleRequestLoginOtp}
+                          className="shrink-0 rounded-xl border border-[#0C831F] bg-[#0C831F]/10 px-3 py-2 text-xs font-extrabold text-[#0C831F] disabled:opacity-50 dark:border-[#06B6D4] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]"
+                        >
+                          {otpBusy
+                            ? 'Sending...'
+                            : loginOtpResendAtMs > nowMs
+                              ? `Resend in ${Math.max(1, Math.ceil((loginOtpResendAtMs - nowMs) / 1000))}s`
+                              : loginOtpChallengeId
+                                ? 'Resend OTP'
+                                : 'Send OTP'}
+                        </button>
+                      </div>
+                    </div>
+                    {loginOtpChallengeId && (
+                      <div>
+                        <label
+                          htmlFor="retailer-login-otp"
+                          className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                        >
+                          6-Digit SMS OTP
+                        </label>
+                        <input
+                          id="retailer-login-otp"
+                          type="text"
+                          required
+                          inputMode="numeric"
+                          maxLength={6}
+                          placeholder="Enter 6-digit OTP"
+                          value={loginOtpInput}
+                          onChange={(e) =>
+                            setLoginOtpInput(
+                              e.target.value.replace(/\D/g, '').slice(0, 6)
+                            )
+                          }
+                          className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 font-mono text-sm font-black tracking-widest outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                        />
+                      </div>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={
+                        busy ||
+                        !roomInput.trim() ||
+                        !loginOtpChallengeId ||
+                        loginOtpInput.length !== 6
                       }
-                      className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold tracking-widest outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={busy || !roomInput.trim() || pinInput.length !== 4}
-                    className="w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
-                  >
-                    {busy ? 'Signing in...' : 'Sign In & Stay Logged In'}
-                  </button>
-                </form>
+                      className="w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                    >
+                      {busy ? 'Verifying OTP...' : 'Verify OTP & Sign In'}
+                    </button>
+                  </form>
+                ) : (
+                  <>
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {[
+                        { room: '101', pin: '1111', label: '101 (Aarav)' },
+                        { room: '204', pin: '2222', label: '204 (Kabir)' },
+                        { room: '308', pin: '3333', label: '308 (Meera)' },
+                        { room: '412', pin: '4444', label: '412 (Weekly Frozen)' },
+                      ].map((demo) => (
+                        <button
+                          key={demo.room}
+                          type="button"
+                          onClick={() => {
+                            setRoomInput(demo.room);
+                            setPinInput(demo.pin);
+                          }}
+                          className="rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-2 py-1 text-[11px] font-semibold text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)]"
+                        >
+                          Demo {demo.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <form onSubmit={handleLogin} className="mt-4 space-y-3">
+                      <div>
+                        <label
+                          htmlFor="retailer-room"
+                          className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                        >
+                          Room Number or Phone
+                        </label>
+                        <input
+                          id="retailer-room"
+                          type="text"
+                          required
+                          placeholder="e.g. 101"
+                          value={roomInput}
+                          onChange={(e) => setRoomInput(e.target.value)}
+                          className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="retailer-pin"
+                          className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                        >
+                          4-Digit PIN
+                        </label>
+                        <input
+                          ref={pinInputRef}
+                          id="retailer-pin"
+                          type="password"
+                          required
+                          inputMode="numeric"
+                          pattern="[0-9]{4}"
+                          maxLength={4}
+                          placeholder="••••"
+                          value={pinInput}
+                          onChange={(e) =>
+                            setPinInput(
+                              e.target.value.replace(/\D/g, '').slice(0, 4)
+                            )
+                          }
+                          className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold tracking-widest outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={busy || !roomInput.trim() || pinInput.length !== 4}
+                        className="w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                      >
+                        {busy ? 'Signing in...' : 'Sign In & Stay Logged In'}
+                      </button>
+                    </form>
+                  </>
+                )}
               </>
             ) : (
               <>
@@ -1143,17 +1512,60 @@ export function SellerApp() {
                   Create Seller Account
                 </h1>
                 <p className="mt-1 text-xs text-[var(--hd-text-secondary)]">
-                  Verify your phone number once via OTP during registration. You
-                  will stay logged in permanently afterward.
+                  Register your unique Room Number and Mobile Number via SMS
+                  OTP. Seller name and backup PIN are optional.
                 </p>
 
                 <form onSubmit={handleRegister} className="mt-4 space-y-3">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="reg-room"
+                        className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                      >
+                        Room Number (Primary)
+                      </label>
+                      <input
+                        id="reg-room"
+                        type="text"
+                        required
+                        placeholder="e.g. 502"
+                        value={regRoom}
+                        onChange={(e) => setRegRoom(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="reg-pin"
+                        className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                      >
+                        4-Digit PIN (Optional)
+                      </label>
+                      <input
+                        id="reg-pin"
+                        type="password"
+                        inputMode="numeric"
+                        pattern="[0-9]{4}"
+                        maxLength={4}
+                        placeholder="Optional"
+                        value={regPin}
+                        onChange={(e) =>
+                          setRegPin(
+                            e.target.value.replace(/\D/g, '').slice(0, 4)
+                          )
+                        }
+                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold tracking-widest outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      />
+                    </div>
+                  </div>
+
                   <div>
                     <label
                       htmlFor="reg-phone"
                       className="block text-xs font-bold text-[var(--hd-text-secondary)]"
                     >
-                      Phone Number (One-Time OTP Verification)
+                      Mobile Number (SMS OTP Verification)
                     </label>
                     <div className="mt-1 flex gap-2">
                       <input
@@ -1167,25 +1579,25 @@ export function SellerApp() {
                       />
                       <button
                         type="button"
-                        disabled={otpBusy || !regPhone.trim()}
+                        disabled={
+                          otpBusy ||
+                          !regPhone.trim() ||
+                          !regRoom.trim() ||
+                          regResendAtMs > nowMs
+                        }
                         onClick={handleRequestRegOtp}
                         className="shrink-0 rounded-xl border border-[#0C831F] bg-[#0C831F]/10 px-3 py-2 text-xs font-extrabold text-[#0C831F] disabled:opacity-50 dark:border-[#06B6D4] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]"
                       >
                         {otpBusy
                           ? 'Sending...'
-                          : regOtpChallengeId
-                            ? 'Resend OTP'
-                            : 'Send OTP'}
+                          : regResendAtMs > nowMs
+                            ? `Resend in ${Math.max(1, Math.ceil((regResendAtMs - nowMs) / 1000))}s`
+                            : regOtpChallengeId
+                              ? 'Resend OTP'
+                              : 'Send OTP'}
                       </button>
                     </div>
                   </div>
-
-                  {regDevOtpHint && (
-                    <div className="rounded-xl border border-amber-400/60 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-bold text-amber-900 dark:text-amber-200">
-                      Demo OTP Code:{' '}
-                      <code className="font-mono text-sm">{regDevOtpHint}</code>
-                    </div>
-                  )}
 
                   {regOtpChallengeId && (
                     <div>
@@ -1193,7 +1605,7 @@ export function SellerApp() {
                         htmlFor="reg-otp"
                         className="block text-xs font-bold text-[var(--hd-text-secondary)]"
                       >
-                        6-Digit OTP
+                        6-Digit SMS OTP
                       </label>
                       <input
                         id="reg-otp"
@@ -1211,62 +1623,17 @@ export function SellerApp() {
                     </div>
                   )}
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label
-                        htmlFor="reg-room"
-                        className="block text-xs font-bold text-[var(--hd-text-secondary)]"
-                      >
-                        Room Number
-                      </label>
-                      <input
-                        id="reg-room"
-                        type="text"
-                        required
-                        placeholder="e.g. 502"
-                        value={regRoom}
-                        onChange={(e) => setRegRoom(e.target.value)}
-                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="reg-pin"
-                        className="block text-xs font-bold text-[var(--hd-text-secondary)]"
-                      >
-                        4-Digit PIN
-                      </label>
-                      <input
-                        id="reg-pin"
-                        type="password"
-                        required
-                        inputMode="numeric"
-                        pattern="[0-9]{4}"
-                        maxLength={4}
-                        placeholder="••••"
-                        value={regPin}
-                        onChange={(e) =>
-                          setRegPin(
-                            e.target.value.replace(/\D/g, '').slice(0, 4)
-                          )
-                        }
-                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold tracking-widest outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-                      />
-                    </div>
-                  </div>
-
                   <div>
                     <label
                       htmlFor="reg-name"
                       className="block text-xs font-bold text-[var(--hd-text-secondary)]"
                     >
-                      Seller Name
+                      Seller Name (Optional)
                     </label>
                     <input
                       id="reg-name"
                       type="text"
-                      required
-                      placeholder="e.g. Ananya"
+                      placeholder="Optional (defaults to Room)"
                       value={regName}
                       onChange={(e) => setRegName(e.target.value)}
                       className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
@@ -1306,9 +1673,8 @@ export function SellerApp() {
                     disabled={
                       busy ||
                       !regRoom.trim() ||
-                      !regName.trim() ||
                       !regUpi.trim() ||
-                      regPin.length !== 4 ||
+                      (regPin.length > 0 && regPin.length !== 4) ||
                       !regOtpChallengeId ||
                       regOtp.length !== 6
                     }
@@ -1358,7 +1724,9 @@ export function SellerApp() {
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
                   <span className="inline-flex items-center rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-white">
-                    Weekly Khata Freeze
+                    {retailer.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR
+                      ? `Dues Cap Freeze (≥ ₹${RETAILER_FREEZE_DUES_THRESHOLD_INR})`
+                      : 'Weekly Khata Freeze'}
                   </span>
                   <h1 className="mt-2 text-lg font-black text-red-700 dark:text-red-300">
                     STORE FROZEN — Room {retailer.room_number} ({retailer.seller_name})
@@ -1384,11 +1752,21 @@ export function SellerApp() {
                 </div>
               </div>
               <p className="mt-2 text-xs leading-relaxed text-red-800/90 dark:text-red-200/90">
-                Your 7-day weekly khata cycle ended with{' '}
-                <strong>₹{retailer.unpaid_dues_inr}</strong> in accumulated
-                commission (₹1 per item sold). Pay your dues to Admin UPI and wait
-                for Admin to settle your khata in <code>/admin</code> to unlock
-                your store.
+                {retailer.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR ? (
+                  <>
+                    Your unpaid Khata dues reached{' '}
+                    <strong>₹{retailer.unpaid_dues_inr}</strong> (₹
+                    {RETAILER_FREEZE_DUES_THRESHOLD_INR} freeze limit).
+                  </>
+                ) : (
+                  <>
+                    Your 7-day weekly khata cycle ended with{' '}
+                    <strong>₹{retailer.unpaid_dues_inr}</strong> in
+                    accumulated dues.
+                  </>
+                )}{' '}
+                Pay your dues to Admin UPI and wait for Admin to settle your
+                khata in <code>/admin</code> to unlock your store.
               </p>
 
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-400/40 bg-[var(--hd-surface)] px-3.5 py-2.5 text-xs">
@@ -1613,14 +1991,36 @@ export function SellerApp() {
 
                 <div className="mt-2.5 flex flex-wrap items-baseline justify-between gap-2">
                   <p className="text-sm font-black">
-                    Weekly Commission Dues: ₹{retailer.unpaid_dues_inr}{' '}
+                    Unpaid Dues: ₹{retailer.unpaid_dues_inr}{' '}
                     <span className="text-xs font-semibold text-[var(--hd-text-secondary)]">
-                      (₹1/item unit)
+                      / ₹{RETAILER_FREEZE_DUES_THRESHOLD_INR} freeze cap (₹1/unit • ₹{RETAILER_OUT_OF_STOCK_PENALTY_INR} OOS penalty)
                     </span>
                   </p>
                   <p className="text-sm font-black text-[#0C831F] dark:text-[#06B6D4]">
                     Credit: ₹{retailer.credit_balance_inr}
                   </p>
+                </div>
+
+                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[var(--hd-surface-muted)]">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      retailer.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR
+                        ? 'bg-red-600'
+                        : retailer.unpaid_dues_inr >= 15
+                          ? 'bg-amber-500'
+                          : 'bg-[#0C831F] dark:bg-[#06B6D4]'
+                    }`}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (retailer.unpaid_dues_inr /
+                            RETAILER_FREEZE_DUES_THRESHOLD_INR) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
                 </div>
 
                 <p className="mt-1.5 text-[11px] text-[var(--hd-text-secondary)]">
@@ -1819,7 +2219,7 @@ export function SellerApp() {
                   onClick={handleRefuseOrder}
                   className="mt-3 w-full rounded-xl border border-red-400/70 bg-[var(--hd-danger-soft)] px-4 py-2.5 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:text-red-300"
                 >
-                  Can&apos;t fulfil (sets ordered stock to 0 &amp; reroutes)
+                  Can&apos;t fulfil / Out of Stock (₹{RETAILER_OUT_OF_STOCK_PENALTY_INR} penalty, zeroes stock &amp; reroutes)
                 </button>
               </section>
             ) : (

@@ -1,25 +1,41 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { NextRequest } from 'next/server';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createSeededRepository, hashPin, HostelDropEngine, verifyPin } from '@/lib/engine';
+import {
+  ADMIN_COOKIE_NAME,
+  computeAdminSessionToken,
+} from '@/lib/server/admin-auth';
+import {
+  setSmsDispatchTestHook,
+  type DispatchedSmsRecord,
+} from '@/lib/server/sms-provider';
 import {
   BUYER_COOKIE_NAME,
   PERMANENT_SESSION_TTL_SECONDS,
   RETAILER_COOKIE_NAME,
   resetInMemoryLoginRateLimits,
+  signBuyerToken,
   signRetailerToken,
   verifyBuyerToken,
   verifyRetailerToken,
 } from './retailer-auth';
+import { GET as adminGet, POST as adminPost } from '@/app/api/admin/route';
 import { POST as otpRequestPost } from '@/app/api/auth/otp/request/route';
 import { POST as buyerVerifyOtpPost } from '@/app/api/buyer/auth/verify-otp/route';
 import { GET as buyerGet } from '@/app/api/buyer/route';
+import { POST as catalogSameSellerPost } from '@/app/api/catalog/same-seller/route';
+import { POST as ordersPost } from '@/app/api/orders/route';
+import { POST as orderReceivedPost } from '@/app/api/orders/[id]/received/route';
+import { POST as retailerVerifyOtpPost } from '@/app/api/retailer/auth/verify-otp/route';
 import { POST as retailerLoginPost } from '@/app/api/retailer/login/route';
 import { POST as retailerLogoutPost } from '@/app/api/retailer/logout/route';
 import { POST as retailerRegisterPost } from '@/app/api/retailer/register/route';
+import { POST as retailerRoomEntryPost } from '@/app/api/retailer/room-entry/route';
 import { GET as sellerDashboardGet } from '@/app/api/seller/route';
 import { POST as sellerHeartbeatPost } from '@/app/api/seller/heartbeat/route';
+import { POST as sellerAcceptOrderPost } from '@/app/api/seller/orders/[id]/accept/route';
 import { PUT as sellerStockPut } from '@/app/api/seller/stock/route';
 import { POST as verifyHandoverPost } from '@/app/api/seller/orders/[id]/verify/route';
 import { POST as fulfillRewardPost } from '@/app/api/seller/rewards/[id]/fulfill/route';
@@ -47,9 +63,26 @@ function makeJsonRequest(
 }
 
 describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
+  const sentSms: DispatchedSmsRecord[] = [];
+  const originalAdminKey = process.env.ADMIN_ACCESS_KEY;
+
   beforeEach(() => {
+    sentSms.length = 0;
+    process.env.ADMIN_ACCESS_KEY = 'test-admin-key-sms';
+    setSmsDispatchTestHook((record) => {
+      sentSms.push(record);
+    });
     resetInMemoryLoginRateLimits();
     resetGlobalInMemoryEngine();
+  });
+
+  afterEach(() => {
+    setSmsDispatchTestHook(undefined);
+    if (originalAdminKey === undefined) {
+      delete process.env.ADMIN_ACCESS_KEY;
+    } else {
+      process.env.ADMIN_ACCESS_KEY = originalAdminKey;
+    }
   });
 
   it('hashes retailer PINs with bcrypt and verifies accurately', () => {
@@ -89,7 +122,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(cookie?.httpOnly).toBe(true);
 
     const verified = await verifyRetailerToken(cookie?.value);
-    expect(verified).toEqual({ room_number: '101' });
+    expect(verified?.room_number).toBe('101');
   });
 
   it('enforces 5 login attempts per 15 minutes per room/IP and returns 429 on 6th attempt', async () => {
@@ -201,28 +234,39 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(validJson.retailer.room_number).toBe('101');
   });
 
-  it('registers a new retailer via /api/retailer/register with one-time phone OTP and permanent session cookie', async () => {
+  it('registers a new retailer via SMS OTP with optional name/pin, permanent session cookie, and enforces room uniqueness', async () => {
     const otpReq = makeJsonRequest(
       'http://localhost:3000/api/auth/otp/request',
       'POST',
-      { role: 'retailer', phone_number: '9876543210' }
+      {
+        role: 'retailer',
+        mode: 'register',
+        room_number: ' b605 ',
+        phone_number: '9876543210',
+      }
     );
     const otpRes = await otpRequestPost(otpReq);
     expect(otpRes.status).toBe(200);
     const otpJson = await otpRes.json();
     expect(typeof otpJson.challenge_id).toBe('string');
-    expect(otpJson.dev_otp).toMatch(/^\d{6}$/);
+    expect(otpJson.room_number).toBe('B605');
+    expect(otpJson.sms_sent).toBe(true);
+    // Plaintext OTP must never be exposed in HTTP response
+    expect(otpJson.dev_otp).toBeUndefined();
+    expect(otpJson.otp).toBeUndefined();
+    expect(sentSms).toHaveLength(1);
+    expect(sentSms[0].to).toBe('+919876543210');
+    expect(sentSms[0].otp).toMatch(/^\d{6}$/);
 
+    // Registration succeeds even when seller_name and pin are omitted
     const regReq = makeJsonRequest(
       'http://localhost:3000/api/retailer/register',
       'POST',
       {
-        room_number: '605',
-        seller_name: 'Vikram',
+        room_number: 'b605',
         upi_id: 'vikram605@upi',
-        pin: '7890',
         phone_number: '9876543210',
-        otp: otpJson.dev_otp,
+        otp: sentSms[0].otp,
         otp_challenge_id: otpJson.challenge_id,
         offers_delivery: true,
       }
@@ -231,8 +275,8 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(regRes.status).toBe(201);
 
     const regJson = await regRes.json();
-    expect(regJson.retailer.room_number).toBe('605');
-    expect(regJson.retailer.seller_name).toBe('Vikram');
+    expect(regJson.retailer.room_number).toBe('B605');
+    expect(regJson.retailer.seller_name).toBe('Room B605');
     expect(regJson.retailer.phone_number).toBe('+919876543210');
     expect(regJson.retailer.offers_delivery).toBe(true);
     expect(regJson.retailer.pin_hash).toBeUndefined();
@@ -242,7 +286,8 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(cookie?.httpOnly).toBe(true);
     expect(cookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
     expect(await verifyRetailerToken(cookie?.value)).toEqual({
-      room_number: '605',
+      room_number: 'B605',
+      phone_number: '+919876543210',
     });
 
     // Dashboard shows all active master catalog products initialized with quantity = 0
@@ -258,29 +303,52 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       dashJson.products.every((p: { quantity: number }) => p.quantity === 0)
     ).toBe(true);
 
-    // Duplicate room registration is rejected (with a fresh OTP)
-    const otpRes2 = await (
-      await otpRequestPost(
-        makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
-          role: 'retailer',
-          phone_number: '9876543211',
-        })
-      )
-    ).json();
-    const dupRes = await retailerRegisterPost(
-      makeJsonRequest('http://localhost:3000/api/retailer/register', 'POST', {
-        room_number: '605',
-        seller_name: 'Dup',
-        upi_id: 'dup@upi',
-        pin: '1234',
+    // Case-insensitive duplicate room claim is rejected upfront at OTP request or register with exact error
+    const dupOtpRes = await otpRequestPost(
+      makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
+        role: 'retailer',
+        mode: 'register',
+        room_number: 'B605',
         phone_number: '9876543211',
-        otp: otpRes2.dev_otp,
-        otp_challenge_id: otpRes2.challenge_id,
       })
     );
-    expect(dupRes.status).toBe(400);
+    expect(dupOtpRes.status).toBe(400);
+    const dupOtpJson = await dupOtpRes.json();
+    expect(dupOtpJson.error).toContain('Room number not available');
+    expect(dupOtpJson.error).toContain('Admin (customer service)');
 
-    // Verify register_retailer SQL RPC exists and enforces SECURITY DEFINER + bcrypt + is_active = true
+    // Signing in directly with SMS OTP for existing registered room 101 succeeds without PIN
+    const signinOtpRes = await otpRequestPost(
+      makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
+        role: 'retailer',
+        mode: 'signin',
+        room_number: '101',
+        phone_number: '9800000101',
+      })
+    );
+    expect(signinOtpRes.status).toBe(200);
+    const signinOtpJson = await signinOtpRes.json();
+    expect(sentSms).toHaveLength(2);
+
+    const verifyRetailerOtpRes = await retailerVerifyOtpPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/retailer/auth/verify-otp',
+        'POST',
+        {
+          challenge_id: signinOtpJson.challenge_id,
+          room_number: '101',
+          phone_number: '9800000101',
+          otp: sentSms[1].otp,
+        }
+      )
+    );
+    expect(verifyRetailerOtpRes.status).toBe(200);
+    const verifyRetailerOtpJson = await verifyRetailerOtpRes.json();
+    expect(verifyRetailerOtpJson.authenticated).toBe(true);
+    expect(verifyRetailerOtpJson.retailer.room_number).toBe('101');
+    expect(verifyRetailerOtpJson.retailer.phone_number).toBe('+919800000101');
+
+    // Verify register_retailer SQL RPC exists and enforces SECURITY DEFINER + bcrypt + room uniqueness
     const rpcSql = readFileSync(
       resolve(
         process.cwd(),
@@ -292,56 +360,153 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(rpcSql).toContain('SECURITY DEFINER');
     expect(rpcSql).toContain('INSERT INTO public.retailer_credentials');
     expect(rpcSql).toContain('WHERE p.is_active = true');
+
+    const migration0005Sql = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0005_sms_otp_room_identity.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0005Sql).toContain('Room number not available');
+    expect(migration0005Sql).toContain('CREATE TABLE IF NOT EXISTS public.sms_sender_numbers');
   });
 
-  it('verifies buyer phone once via OTP and persists permanent buyer session cookie', async () => {
+  it('enforces OTP resend cooldown, wrong-attempt limits, buyer room uniqueness, and admin SMS sender switching', async () => {
+    // 1. Admin checks and switches active SMS sender number
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+    const adminRes0 = await adminGet(
+      new NextRequest('http://localhost:3000/api/admin', {
+        headers: { cookie: adminCookie },
+      })
+    );
+    expect(adminRes0.status).toBe(200);
+    const adminJson0 = await adminRes0.json();
+    expect(adminJson0.sms_sender_numbers.length).toBeGreaterThanOrEqual(2);
+
+    const addSenderRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'add_sms_sender',
+          phone_number: '9998887776',
+          label: 'Night Desk Gateway',
+          set_active: true,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(addSenderRes.status).toBe(201);
+    const addSenderJson = await addSenderRes.json();
+    const addedSender = addSenderJson.sms_sender_numbers.find(
+      (s: { phone_number: string }) => s.phone_number === '+919998887776'
+    );
+    expect(addedSender?.phone_number).toBe('+919998887776');
+    expect(addedSender?.is_active).toBe(true);
+
+    // 2. Buyer requests OTP for unique Room 611 -> uses newly switched active sender
     const otpReq = makeJsonRequest(
       'http://localhost:3000/api/auth/otp/request',
       'POST',
-      { role: 'buyer', phone_number: '9123456789' }
+      {
+        role: 'buyer',
+        mode: 'register',
+        room_number: ' 611 ',
+        phone_number: '9123456789',
+      }
     );
     const otpRes = await otpRequestPost(otpReq);
     expect(otpRes.status).toBe(200);
     const otpJson = await otpRes.json();
+    expect(otpJson.dev_otp).toBeUndefined();
+    expect(otpJson.sender_number).toBe('+919998887776');
+    expect(sentSms).toHaveLength(1);
+    expect(sentSms[0].from).toBe('+919998887776');
 
-    // Wrong OTP fails
-    const badVerify = await buyerVerifyOtpPost(
+    // Immediate resend hits 60s cooldown (429 RATE_LIMITED)
+    const cooldownRes = await otpRequestPost(
+      makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
+        role: 'buyer',
+        mode: 'register',
+        room_number: '611',
+        phone_number: '9123456789',
+      })
+    );
+    expect(cooldownRes.status).toBe(429);
+    const cooldownJson = await cooldownRes.json();
+    expect(cooldownJson.code).toBe('RATE_LIMITED');
+
+    // Wrong OTP fails, and 5 wrong attempts lock the challenge
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const badVerify = await buyerVerifyOtpPost(
+        makeJsonRequest(
+          'http://localhost:3000/api/buyer/auth/verify-otp',
+          'POST',
+          {
+            challenge_id: otpJson.challenge_id,
+            room_number: '611',
+            phone_number: '9123456789',
+            otp: '000000',
+          }
+        )
+      );
+      expect(badVerify.status).toBe(401);
+    }
+
+    // Wait-free test: even correct OTP fails after 5 wrong attempts
+    const lockedVerify = await buyerVerifyOtpPost(
       makeJsonRequest(
         'http://localhost:3000/api/buyer/auth/verify-otp',
         'POST',
         {
           challenge_id: otpJson.challenge_id,
+          room_number: '611',
           phone_number: '9123456789',
-          otp: '000000',
+          otp: sentSms[0].otp,
         }
       )
     );
-    expect(badVerify.status).toBe(401);
+    expect(lockedVerify.status).toBe(429);
 
-    // Correct OTP succeeds and sets permanent buyer cookie
+    // Issue fresh challenge on another phone/room vs same room after reset via direct verify test on Room 612
+    const otpReq2 = await otpRequestPost(
+      makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
+        role: 'buyer',
+        mode: 'register',
+        room_number: '612',
+        phone_number: '9123456780',
+      })
+    );
+    expect(otpReq2.status).toBe(200);
+    const otpJson2 = await otpReq2.json();
+
     const okVerify = await buyerVerifyOtpPost(
       makeJsonRequest(
         'http://localhost:3000/api/buyer/auth/verify-otp',
         'POST',
         {
-          challenge_id: otpJson.challenge_id,
-          phone_number: '9123456789',
-          otp: otpJson.dev_otp,
+          challenge_id: otpJson2.challenge_id,
+          room_number: '612',
+          phone_number: '9123456780',
+          otp: sentSms[1].otp,
         }
       )
     );
     expect(okVerify.status).toBe(200);
     const okJson = await okVerify.json();
     expect(okJson.authenticated).toBe(true);
-    expect(okJson.consumer.phone_number).toBe('+919123456789');
+    expect(okJson.consumer.phone_number).toBe('+919123456780');
+    expect(okJson.consumer.room_number).toBe('612');
 
     const buyerCookie = okVerify.cookies.get(BUYER_COOKIE_NAME);
     expect(buyerCookie?.httpOnly).toBe(true);
     expect(buyerCookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
     const verifiedToken = await verifyBuyerToken(buyerCookie?.value);
-    expect(verifiedToken?.phone_number).toBe('+919123456789');
+    expect(verifiedToken?.phone_number).toBe('+919123456780');
+    expect(verifiedToken?.room_number).toBe('612');
 
-    // Subsequent /api/buyer visit with cookie stays logged in automatically without device_id param
+    // Subsequent /api/buyer visit with cookie stays logged in automatically
     const dashRes = await buyerGet(
       new NextRequest('http://localhost:3000/api/buyer', {
         headers: { cookie: `${BUYER_COOKIE_NAME}=${buyerCookie!.value}` },
@@ -351,6 +516,21 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const dashJson = await dashRes.json();
     expect(dashJson.authenticated).toBe(true);
     expect(dashJson.consumer.device_id).toBe(verifiedToken!.device_id);
+    expect(dashJson.consumer.room_number).toBe('612');
+
+    // Different buyer claiming occupied room 612 receives "Room number not available"
+    const occupiedRoomRes = await otpRequestPost(
+      makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
+        role: 'buyer',
+        mode: 'register',
+        room_number: ' 612 ',
+        phone_number: '9123456781',
+      })
+    );
+    expect(occupiedRoomRes.status).toBe(400);
+    const occupiedRoomJson = await occupiedRoomRes.json();
+    expect(occupiedRoomJson.error).toContain('Room number not available');
+    expect(occupiedRoomJson.error).toContain('Admin (customer service)');
   });
 
   it('supports multi-device sign-in and per-device sign-out without breaking active room heartbeats', async () => {
@@ -395,7 +575,10 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(hbJson.retailer.is_open).toBe(true);
 
     // Even if token1 was held before logout, both tokens are independent stateless room tokens
-    expect(await verifyRetailerToken(token1)).toEqual({ room_number: '101' });
+    expect(await verifyRetailerToken(token1)).toEqual({
+      room_number: '101',
+      phone_number: '+919800000101',
+    });
 
     // Shared-device "Close & Log Out" closes the outgoing seller's store and clears cookie so Seller 2 can sign in
     const closeLogoutRes = await retailerLogoutPost(
@@ -417,5 +600,374 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       })
     );
     expect((await dashAfterClose.json()).retailer.is_open).toBe(false);
+  });
+
+  it('allows room-number-only fast entry for already-registered rooms and rejects unregistered rooms', async () => {
+    const entryRes = await retailerRoomEntryPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
+        room_number: '101',
+      })
+    );
+    expect(entryRes.status).toBe(200);
+    const entryJson = await entryRes.json();
+    expect(entryJson.authenticated).toBe(true);
+    expect(entryJson.retailer.room_number).toBe('101');
+    expect(entryJson.retailer.pin_hash).toBeUndefined();
+    expect(typeof entryJson.realtime_token).toBe('string');
+
+    const cookie = entryRes.cookies.get(RETAILER_COOKIE_NAME);
+    expect(cookie?.httpOnly).toBe(true);
+    expect(cookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
+    expect((await verifyRetailerToken(cookie?.value))?.room_number).toBe('101');
+
+    const dashRes = await sellerDashboardGet(
+      new NextRequest('http://localhost:3000/api/seller', {
+        headers: { cookie: `${RETAILER_COOKIE_NAME}=${cookie!.value}` },
+      })
+    );
+    expect(dashRes.status).toBe(200);
+    expect((await dashRes.json()).retailer.room_number).toBe('101');
+
+    // Unregistered room number is rejected with 404 RETAILER_NOT_FOUND
+    const unknownRes = await retailerRoomEntryPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
+        room_number: '999',
+      })
+    );
+    expect(unknownRes.status).toBe(404);
+    const unknownJson = await unknownRes.json();
+    expect(unknownJson.code).toBe('RETAILER_NOT_FOUND');
+  });
+
+  it('allows no-login Go and Pick Up self-pickup orders end-to-end with blind pre-confirmation privacy', async () => {
+    const anonDeviceId = 'anon-pickup-device-1';
+
+    // 1. Unauthenticated buyer dashboard works via device_id
+    const initBuyerRes = await buyerGet(
+      new NextRequest(
+        `http://localhost:3000/api/buyer?device_id=${anonDeviceId}`
+      )
+    );
+    expect(initBuyerRes.status).toBe(200);
+    const initBuyerJson = await initBuyerRes.json();
+    expect(initBuyerJson.authenticated).toBe(false);
+
+    // 2. Blind same-seller bundling works without login
+    const bundleRes = await catalogSameSellerPost(
+      makeJsonRequest('http://localhost:3000/api/catalog/same-seller', 'POST', {
+        device_id: anonDeviceId,
+        delivery_type: 'pickup',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+    expect(bundleRes.status).toBe(200);
+    const bundleJson = await bundleRes.json();
+    expect(bundleJson.matched).toBe(true);
+    expect(typeof bundleJson.candidate_token).toBe('string');
+
+    // 3. Place self-pickup order without BUYER_COOKIE_NAME
+    const orderRes = await ordersPost(
+      makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
+        device_id: anonDeviceId,
+        delivery_type: 'pickup',
+        candidate_token: bundleJson.candidate_token,
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+    expect(orderRes.status).toBe(201);
+    const orderJson = await orderRes.json();
+    expect(orderJson.order_view.order.status).toBe('pending_acceptance');
+    // Seller identifiers strictly hidden pre-confirmation
+    expect(orderJson.order_view.order.retailer_room).toBe('');
+    expect(orderJson.order_view.retailer_name).toBe('');
+    expect(orderJson.order_view.retailer_upi_id).toBe('');
+    expect(orderJson.order_view.secret_letter).toBeNull();
+
+    // 4. Seller accepts using room-entry session; buyer sees revealed room & code without login
+    const actualOrder = await globalThis.__hosteldropRepository!.getOrderById(
+      orderJson.order_view.order.id
+    );
+    expect(actualOrder).toBeTruthy();
+
+    const sellerEntry = await retailerRoomEntryPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
+        room_number: actualOrder!.retailer_room,
+      })
+    );
+    const sellerCookie = sellerEntry.cookies.get(RETAILER_COOKIE_NAME)!.value;
+
+    const acceptRes = await sellerAcceptOrderPost(
+      makeJsonRequest(
+        `http://localhost:3000/api/seller/orders/${actualOrder!.id}/accept`,
+        'POST',
+        {},
+        { cookie: `${RETAILER_COOKIE_NAME}=${sellerCookie}` }
+      ),
+      { params: Promise.resolve({ id: actualOrder!.id }) }
+    );
+    expect(acceptRes.status).toBe(200);
+
+    const revealedBuyerRes = await buyerGet(
+      new NextRequest(
+        `http://localhost:3000/api/buyer?device_id=${anonDeviceId}`
+      )
+    );
+    const revealedJson = await revealedBuyerRes.json();
+    expect(revealedJson.active_order.order.status).toBe('active');
+    expect(revealedJson.active_order.order.retailer_room).toBe(
+      actualOrder!.retailer_room
+    );
+    expect(revealedJson.active_order.secret_letter).toMatch(/^[AKPT]$/);
+
+    // Verify 3-min fallback handover route also accepts anon device_id cleanly (returns 425 TOO_EARLY before 3 min rather than 401)
+    const earlyReceivedRes = await orderReceivedPost(
+      makeJsonRequest(
+        `http://localhost:3000/api/orders/${actualOrder!.id}/received`,
+        'POST',
+        { device_id: anonDeviceId }
+      ),
+      { params: Promise.resolve({ id: actualOrder!.id }) }
+    );
+    expect(earlyReceivedRes.status).toBe(425);
+
+    // 5. Seller completes handover using the secret letter shown on the no-login buyer screen
+    const verifyRes = await verifyHandoverPost(
+      makeJsonRequest(
+        `http://localhost:3000/api/seller/orders/${actualOrder!.id}/verify`,
+        'POST',
+        { letter: revealedJson.active_order.secret_letter },
+        { cookie: `${RETAILER_COOKIE_NAME}=${sellerCookie}` }
+      ),
+      { params: Promise.resolve({ id: actualOrder!.id }) }
+    );
+    expect(verifyRes.status).toBe(200);
+
+    const postHandoverBuyerRes = await buyerGet(
+      new NextRequest(
+        `http://localhost:3000/api/buyer?device_id=${anonDeviceId}`
+      )
+    );
+    const postHandoverJson = await postHandoverBuyerRes.json();
+    expect(postHandoverJson.active_order).toBeNull();
+    expect(postHandoverJson.consumer.current_streak).toBe(1);
+  });
+
+  it('requires logged-in room_number session for Room-to-Room Service and blocks unauthenticated/room-less delivery', async () => {
+    // 1. Unauthenticated delivery order is rejected with 401
+    const unauthDeliveryRes = await ordersPost(
+      makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
+        device_id: 'unauth-dev-1',
+        delivery_type: 'delivery',
+        consumer_room: '611',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+    expect(unauthDeliveryRes.status).toBe(401);
+
+    // 2. Authenticated buyer WITHOUT a room_number is also rejected for delivery
+    const roomlessDevice = await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
+      phone_number: '9111222333',
+    });
+    const roomlessToken = await signBuyerToken(
+      roomlessDevice.device_id,
+      '+919111222333'
+    );
+    const roomlessDeliveryRes = await ordersPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/orders',
+        'POST',
+        {
+          delivery_type: 'delivery',
+          consumer_room: '611',
+          items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+        },
+        { cookie: `${BUYER_COOKIE_NAME}=${roomlessToken}` }
+      )
+    );
+    expect(roomlessDeliveryRes.status).toBe(401);
+
+    // 3. Authenticated buyer WITH logged-in room_number succeeds on delivery and ignores spoofed consumer_room
+    const roomBuyer = await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
+      phone_number: '9111222444',
+      room_number: '615',
+    });
+    const roomToken = await signBuyerToken(
+      roomBuyer.device_id,
+      '+919111222444',
+      undefined,
+      '615'
+    );
+    const validDeliveryRes = await ordersPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/orders',
+        'POST',
+        {
+          delivery_type: 'delivery',
+          consumer_room: '999', // attempted spoof should be overridden by verified session room 615
+          items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+        },
+        { cookie: `${BUYER_COOKIE_NAME}=${roomToken}` }
+      )
+    );
+    expect(validDeliveryRes.status).toBe(201);
+    const validDeliveryJson = await validDeliveryRes.json();
+    expect(validDeliveryJson.order_view.order.delivery_type).toBe('delivery');
+    expect(validDeliveryJson.order_view.order.consumer_room).toBe('615');
+    expect(validDeliveryJson.order_view.order.delivery_fee_inr).toBe(5);
+  });
+
+  it('enforces cross-role room exclusivity and supports Admin customer-service room lookup, release, and reassignment', async () => {
+    // 1. Consumer claims Room 505
+    const buyer505 = await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
+      phone_number: '9888777666',
+      room_number: ' 505 ',
+      display_name: 'Riya',
+    });
+    expect(buyer505.room_number).toBe('505');
+
+    // Consumer already bound to 505 entering a wrong room (506) gets Admin customer-service guidance
+    const wrongRoomOtpRes = await otpRequestPost(
+      makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
+        role: 'buyer',
+        mode: 'signin',
+        room_number: '506',
+        phone_number: '9888777666',
+      })
+    );
+    expect(wrongRoomOtpRes.status).toBe(400);
+    expect((await wrongRoomOtpRes.json()).error).toContain('Admin (customer service)');
+
+    // Another person trying to use consumer-owned room 505 on retailer room-entry is blocked
+    const crossRoleEntry = await retailerRoomEntryPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
+        room_number: '505',
+      })
+    );
+    expect(crossRoleEntry.status).toBe(400);
+    expect((await crossRoleEntry.json()).error).toContain(
+      'Room number not available'
+    );
+
+    // Buyer logged into Room 505 cannot enter Seller Room 101 via room-entry
+    const buyer505Token = await signBuyerToken(
+      buyer505.device_id,
+      '+919888777666',
+      undefined,
+      '505'
+    );
+    const crossBuyerToSellerRes = await retailerRoomEntryPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/retailer/room-entry',
+        'POST',
+        { room_number: '101' },
+        { cookie: `${BUYER_COOKIE_NAME}=${buyer505Token}` }
+      )
+    );
+    expect(crossBuyerToSellerRes.status).toBe(403);
+    expect((await crossBuyerToSellerRes.json()).error).toContain(
+      'Admin (customer service)'
+    );
+
+    // 2. Admin releases/reassigns rooms safely
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+
+    // Reassigning consumer from wrong Room 505 -> Room 509 frees 505
+    const moveConsumerRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'admin_reassign_room',
+          target_type: 'consumer',
+          target_id: buyer505.device_id,
+          new_room_number: ' 509 ',
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(moveConsumerRes.status).toBe(200);
+    const moveConsumerJson = await moveConsumerRes.json();
+    expect(moveConsumerJson.previous_room_number).toBe('505');
+    expect(moveConsumerJson.new_room_number).toBe('509');
+    expect(moveConsumerJson.consumer.room_number).toBe('509');
+
+    // Reassigning Retailer 101 -> 509 without release_conflicting_consumer fails cleanly
+    const conflictMoveRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'admin_reassign_room',
+          target_type: 'retailer',
+          target_id: '101',
+          new_room_number: '509',
+          release_conflicting_consumer: false,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(conflictMoveRes.status).toBe(400);
+
+    // Admin releases consumer room 509 explicitly, then reassigns Retailer 101 -> 505 (cascading stock, orders & credentials)
+    const releaseRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'admin_release_consumer_room',
+          device_id: buyer505.device_id,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(releaseRes.status).toBe(200);
+    expect((await releaseRes.json()).consumer.room_number).toBeNull();
+
+    const moveRetailerRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'admin_reassign_room',
+          target_type: 'retailer',
+          target_id: '101',
+          new_room_number: '505',
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(moveRetailerRes.status).toBe(200);
+    const moveRetailerJson = await moveRetailerRes.json();
+    expect(moveRetailerJson.previous_room_number).toBe('101');
+    expect(moveRetailerJson.new_room_number).toBe('505');
+
+    // Fast entry & PIN login now work for reassigned Room 505 and Room 101 is freed
+    const reassignedEntryRes = await retailerRoomEntryPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
+        room_number: '505',
+      })
+    );
+    expect(reassignedEntryRes.status).toBe(200);
+    expect((await reassignedEntryRes.json()).retailer.room_number).toBe('505');
+
+    const oldRoomEntryRes = await retailerRoomEntryPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
+        room_number: '101',
+      })
+    );
+    expect(oldRoomEntryRes.status).toBe(404);
+
+    // Verify 0006 SQL migration defines admin_reassign_room, admin_release_consumer_room, and ON UPDATE CASCADE
+    const migration0006Sql = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0006_room_exclusivity_and_admin_reassignment.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0006Sql).toContain('ON UPDATE CASCADE');
+    expect(migration0006Sql).toContain('CREATE OR REPLACE FUNCTION public.admin_reassign_room');
+    expect(migration0006Sql).toContain('CREATE OR REPLACE FUNCTION public.admin_release_consumer_room');
+    expect(migration0006Sql).toContain('SECURITY DEFINER');
   });
 });

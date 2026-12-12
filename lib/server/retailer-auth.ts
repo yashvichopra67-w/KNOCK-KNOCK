@@ -38,17 +38,23 @@ export function isRetailerAuthConfigured(): boolean {
 
 export async function signRetailerToken(
   roomNumber: string,
-  ttlSeconds: number = RETAILER_SESSION_TTL_SECONDS
+  ttlSeconds: number = RETAILER_SESSION_TTL_SECONDS,
+  phoneNumber?: string | null
 ): Promise<string> {
   const cleanRoom = roomNumber.trim();
   if (!cleanRoom) {
     throw new EngineError('INVALID_INPUT', 'room_number is required.');
   }
 
-  return new SignJWT({
+  const claims: Record<string, unknown> = {
     role: 'authenticated',
     room_number: cleanRoom,
-  })
+  };
+  if (phoneNumber?.trim()) {
+    claims.phone_number = phoneNumber.trim();
+  }
+
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(`retailer:${cleanRoom}`)
     .setAudience('authenticated')
@@ -59,7 +65,7 @@ export async function signRetailerToken(
 
 export async function verifyRetailerToken(
   token: string | undefined | null
-): Promise<{ room_number: string } | null> {
+): Promise<{ room_number: string; phone_number?: string } | null> {
   if (!token || !token.trim()) {
     return null;
   }
@@ -72,7 +78,11 @@ export async function verifyRetailerToken(
     if (!room) {
       return null;
     }
-    return { room_number: room };
+    const phone =
+      typeof payload.phone_number === 'string' && payload.phone_number.trim()
+        ? payload.phone_number.trim()
+        : undefined;
+    return phone ? { room_number: room, phone_number: phone } : { room_number: room };
   } catch {
     return null;
   }
@@ -118,7 +128,8 @@ export async function requireAuthenticatedRetailerRoom(
 export async function signBuyerToken(
   deviceId: string,
   phoneNumber: string,
-  ttlSeconds: number = BUYER_SESSION_TTL_SECONDS
+  ttlSeconds: number = BUYER_SESSION_TTL_SECONDS,
+  roomNumber?: string | null
 ): Promise<string> {
   const cleanDevice = deviceId.trim();
   const cleanPhone = phoneNumber.trim();
@@ -129,11 +140,16 @@ export async function signBuyerToken(
     );
   }
 
-  return new SignJWT({
+  const claims: Record<string, unknown> = {
     role: 'buyer',
     device_id: cleanDevice,
     phone_number: cleanPhone,
-  })
+  };
+  if (roomNumber?.trim()) {
+    claims.room_number = roomNumber.trim();
+  }
+
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(`buyer:${cleanDevice}`)
     .setIssuedAt()
@@ -143,7 +159,7 @@ export async function signBuyerToken(
 
 export async function verifyBuyerToken(
   token: string | undefined | null
-): Promise<{ device_id: string; phone_number: string } | null> {
+): Promise<{ device_id: string; phone_number: string; room_number?: string } | null> {
   if (!token || !token.trim()) {
     return null;
   }
@@ -159,7 +175,13 @@ export async function verifyBuyerToken(
         ? payload.phone_number.trim()
         : '';
     if (!deviceId || !phone) return null;
-    return { device_id: deviceId, phone_number: phone };
+    const room =
+      typeof payload.room_number === 'string' && payload.room_number.trim()
+        ? payload.room_number.trim()
+        : undefined;
+    return room
+      ? { device_id: deviceId, phone_number: phone, room_number: room }
+      : { device_id: deviceId, phone_number: phone };
   } catch {
     return null;
   }
@@ -167,7 +189,7 @@ export async function verifyBuyerToken(
 
 export async function getAuthenticatedBuyerFromRequest(
   req: NextRequest
-): Promise<{ device_id: string; phone_number: string } | null> {
+): Promise<{ device_id: string; phone_number: string; room_number?: string } | null> {
   const token = req.cookies.get(BUYER_COOKIE_NAME)?.value;
   return verifyBuyerToken(token);
 }

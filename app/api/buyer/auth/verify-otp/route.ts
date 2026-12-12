@@ -12,6 +12,14 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const challengeId = String(body.challenge_id ?? '').trim();
     const phoneNumber = String(body.phone_number ?? '').trim();
+    const roomNumber =
+      typeof body.room_number === 'string' ? body.room_number.trim() : undefined;
+    const displayName =
+      typeof body.name === 'string'
+        ? body.name.trim()
+        : typeof body.display_name === 'string'
+          ? body.display_name.trim()
+          : undefined;
     const otp = String(body.otp ?? '').trim();
     const preferredDeviceId =
       typeof body.preferred_device_id === 'string'
@@ -24,17 +32,21 @@ export async function POST(req: NextRequest) {
       role: 'buyer',
       phone_number: phoneNumber,
       otp,
+      room_number: roomNumber,
     });
 
     const consumer = await engine.registerBuyerWithPhone({
       phone_number: verified.phone_number,
+      room_number: verified.room_number ?? roomNumber,
+      display_name: displayName,
       preferred_device_id: preferredDeviceId,
     });
 
     const token = await signBuyerToken(
       consumer.device_id,
       verified.phone_number,
-      BUYER_SESSION_TTL_SECONDS
+      BUYER_SESSION_TTL_SECONDS,
+      consumer.room_number
     );
 
     const res = NextResponse.json({

@@ -64,8 +64,16 @@ export async function POST(req: NextRequest) {
     await clearRetailerLoginAttempts(rateKeys);
 
     const [sessionToken, realtimeToken] = await Promise.all([
-      signRetailerToken(retailer.room_number, RETAILER_SESSION_TTL_SECONDS),
-      signRetailerToken(retailer.room_number, RETAILER_REALTIME_TTL_SECONDS),
+      signRetailerToken(
+        retailer.room_number,
+        RETAILER_SESSION_TTL_SECONDS,
+        retailer.phone_number
+      ),
+      signRetailerToken(
+        retailer.room_number,
+        RETAILER_REALTIME_TTL_SECONDS,
+        retailer.phone_number
+      ),
     ]);
 
     const res = NextResponse.json({

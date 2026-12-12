@@ -9,18 +9,21 @@ export async function GET(req: NextRequest) {
     const authBuyer = await getAuthenticatedBuyerFromRequest(req);
     const queryDeviceId = req.nextUrl.searchParams.get('device_id') ?? '';
     const deviceId = authBuyer?.device_id || queryDeviceId;
+    const engine = getEngine();
     if (!deviceId) {
+      const spinSettings = await engine.getSpinRewardSettings();
       return NextResponse.json({
         authenticated: false,
         consumer: null,
         active_order: null,
         recent_orders: [],
         reward_claims: [],
+        spin_settings: spinSettings,
+        spin_claims: [],
         server_time: new Date().toISOString(),
       });
     }
 
-    const engine = getEngine();
     const data = await engine.getBuyerDashboardData(deviceId);
     const isVerified = Boolean(
       authBuyer || (data.consumer?.phone_number && data.consumer?.phone_verified_at)

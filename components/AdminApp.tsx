@@ -7,10 +7,20 @@ import type {
   RewardClaim,
   SellerOrderView,
   SellerRefusalLog,
+  SmsSenderNumber,
+  SpinRewardClaim,
+  SpinRewardSettings,
 } from '@/lib/engine/types';
 import type { AdminRetailerSummary } from '@/lib/engine/engine';
 import type { ProductImageStyle } from '@/lib/server/product-image-generator';
-import { RETAILER_HEARTBEAT_TTL_MS } from '@/lib/engine/constants';
+import {
+  DEFAULT_SPIN_REWARD_DESCRIPTION,
+  DEFAULT_SPIN_REWARD_TITLE,
+  DEFAULT_SPIN_WIN_PROBABILITY_PCT,
+  RETAILER_FREEZE_DUES_THRESHOLD_INR,
+  RETAILER_HEARTBEAT_TTL_MS,
+  RETAILER_OUT_OF_STOCK_PENALTY_INR,
+} from '@/lib/engine/constants';
 import { formatISTDateTime } from '@/lib/format';
 import { Masthead } from './Masthead';
 import { ProductTile } from './ProductTile';
@@ -23,6 +33,9 @@ interface AdminPayload {
   refusal_logs: SellerRefusalLog[];
   products: Product[];
   reward_claims: RewardClaim[];
+  sms_sender_numbers?: SmsSenderNumber[];
+  spin_settings?: SpinRewardSettings;
+  spin_claims?: SpinRewardClaim[];
 }
 
 interface AdminAppProps {
@@ -43,6 +56,23 @@ export function AdminApp({
     useState<string>('');
   const [imagePrompt, setImagePrompt] = useState<string>('');
   const [imageStyle, setImageStyle] = useState<ProductImageStyle>('vibrant');
+  const [newSenderPhone, setNewSenderPhone] = useState('');
+  const [newSenderLabel, setNewSenderLabel] = useState('');
+  const [newSenderActive, setNewSenderActive] = useState(true);
+  const [roomLookupQuery, setRoomLookupQuery] = useState('');
+  const [reassignDrafts, setReassignDrafts] = useState<Record<string, string>>({});
+  const [releaseConflictingConsumer, setReleaseConflictingConsumer] =
+    useState(false);
+  const [spinTitleDraft, setSpinTitleDraft] = useState(
+    DEFAULT_SPIN_REWARD_TITLE
+  );
+  const [spinDescDraft, setSpinDescDraft] = useState(
+    DEFAULT_SPIN_REWARD_DESCRIPTION
+  );
+  const [spinPctDraft, setSpinPctDraft] = useState(
+    String(DEFAULT_SPIN_WIN_PROBABILITY_PCT)
+  );
+  const spinDirtyRef = useRef(false);
   const [statusMsg, setStatusMsg] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -71,6 +101,11 @@ export function AdminApp({
         }
         return next;
       });
+      if (!spinDirtyRef.current && json.spin_settings) {
+        setSpinTitleDraft(json.spin_settings.reward_title);
+        setSpinDescDraft(json.spin_settings.reward_description);
+        setSpinPctDraft(String(json.spin_settings.win_probability_pct));
+      }
     }
   }, [authenticated]);
 
@@ -217,6 +252,37 @@ export function AdminApp({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleAddSmsSender = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newSenderPhone.trim()) return;
+    await runAction(
+      {
+        action: 'add_sms_sender',
+        phone_number: newSenderPhone.trim(),
+        label: newSenderLabel.trim() || undefined,
+        set_active: newSenderActive,
+      },
+      `Saved SMS sender number ${newSenderPhone.trim()}.`
+    );
+    setNewSenderPhone('');
+    setNewSenderLabel('');
+  };
+
+  const handleSaveSpinSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pct = Math.max(0, Math.min(100, Math.round(Number(spinPctDraft) || 0)));
+    await runAction(
+      {
+        action: 'update_spin_settings',
+        reward_title: spinTitleDraft.trim(),
+        reward_description: spinDescDraft.trim(),
+        win_probability_pct: pct,
+      },
+      `Saved Spin Wheel settings (${spinTitleDraft.trim()} at ${pct}% win odds).`
+    );
+    spinDirtyRef.current = false;
   };
 
   const selectProductForMedia = (product: Product) => {
@@ -391,6 +457,159 @@ export function AdminApp({
                   <p className="mt-1 text-2xl font-black">{kpi.value}</p>
                 </div>
               ))}
+            </section>
+
+            {/* SMS Sender Numbers Management */}
+            <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-black">SMS Sender Numbers</h2>
+                  <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                    Configure and switch the active outgoing sender phone number
+                    used for HostelDrop SMS OTP delivery.
+                  </p>
+                </div>
+                {data?.sms_sender_numbers &&
+                  data.sms_sender_numbers.some((s) => s.is_active) && (
+                    <span className="rounded-full bg-[#0C831F]/10 px-2.5 py-1 font-mono text-[11px] font-extrabold text-[#0C831F] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]">
+                      Active:{' '}
+                      {data.sms_sender_numbers.find((s) => s.is_active)
+                        ?.phone_number ?? ''}
+                    </span>
+                  )}
+              </div>
+
+              <div className="mt-3 space-y-2">
+                {(data?.sms_sender_numbers ?? []).length === 0 ? (
+                  <p className="rounded-xl border border-dashed border-[var(--hd-border)] p-3 text-xs text-[var(--hd-text-secondary)]">
+                    No SMS sender numbers configured yet. Add one below.
+                  </p>
+                ) : (
+                  (data?.sms_sender_numbers ?? []).map((sender) => (
+                    <div
+                      key={sender.phone_number}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 text-xs ${
+                        sender.is_active
+                          ? 'border-[#0C831F]/60 bg-[#0C831F]/5 dark:border-[#06B6D4]/60 dark:bg-[#06B6D4]/10'
+                          : 'border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/60'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-black">
+                            {sender.phone_number}
+                          </span>
+                          {sender.is_active && (
+                            <span className="rounded-full bg-[#0C831F] px-2 py-0.5 text-[10px] font-black uppercase text-white dark:bg-[#06B6D4] dark:text-[#0B1120]">
+                              Active Sender
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[var(--hd-text-secondary)]">
+                          {sender.label || 'Admin SMS Sender'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {!sender.is_active && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              runAction(
+                                {
+                                  action: 'set_active_sms_sender',
+                                  phone_number: sender.phone_number,
+                                },
+                                `Switched active SMS sender to ${sender.phone_number}.`
+                              )
+                            }
+                            className="rounded-lg bg-[#0C831F] px-2.5 py-1 text-[11px] font-extrabold text-white disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                          >
+                            Set Active
+                          </button>
+                        )}
+                        {(data?.sms_sender_numbers?.length ?? 0) > 1 && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              runAction(
+                                {
+                                  action: 'remove_sms_sender',
+                                  phone_number: sender.phone_number,
+                                },
+                                `Removed sender ${sender.phone_number}.`
+                              )
+                            }
+                            className="rounded-lg border border-red-400/60 px-2.5 py-1 text-[11px] font-bold text-red-700 disabled:opacity-50 dark:text-red-300"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <form
+                onSubmit={handleAddSmsSender}
+                className="mt-3 grid grid-cols-1 gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/50 p-3 sm:grid-cols-12"
+              >
+                <div className="sm:col-span-4">
+                  <label
+                    htmlFor="admin-sms-phone"
+                    className="block text-[10px] font-extrabold uppercase tracking-wide text-[var(--hd-text-secondary)]"
+                  >
+                    Sender Phone Number
+                  </label>
+                  <input
+                    id="admin-sms-phone"
+                    type="tel"
+                    required
+                    placeholder="+919876543210"
+                    value={newSenderPhone}
+                    onChange={(e) => setNewSenderPhone(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[var(--hd-border)] bg-[var(--hd-bg)] px-2.5 py-1.5 font-mono text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label
+                    htmlFor="admin-sms-label"
+                    className="block text-[10px] font-extrabold uppercase tracking-wide text-[var(--hd-text-secondary)]"
+                  >
+                    Label (Optional)
+                  </label>
+                  <input
+                    id="admin-sms-label"
+                    type="text"
+                    placeholder="e.g. HostelDrop Primary SMS"
+                    value={newSenderLabel}
+                    onChange={(e) => setNewSenderLabel(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[var(--hd-border)] bg-[var(--hd-bg)] px-2.5 py-1.5 text-xs font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  />
+                </div>
+                <div className="flex items-end sm:col-span-2">
+                  <label className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs font-bold">
+                    <input
+                      type="checkbox"
+                      checked={newSenderActive}
+                      onChange={(e) => setNewSenderActive(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[#0C831F] dark:accent-[#06B6D4]"
+                    />
+                    <span>Make Active</span>
+                  </label>
+                </div>
+                <div className="flex items-end sm:col-span-2">
+                  <button
+                    type="submit"
+                    disabled={busy || !newSenderPhone.trim()}
+                    className="w-full rounded-lg bg-[#0C831F] px-3 py-1.5 text-xs font-extrabold text-white disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                  >
+                    Add Number
+                  </button>
+                </div>
+              </form>
             </section>
 
             {/* Flagged Sellers Alert (3+ refusals in 24h) */}
@@ -574,7 +793,9 @@ export function AdminApp({
                               )}
                               {r.is_frozen && !r.is_blocked && (
                                 <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold uppercase text-white">
-                                  Weekly Frozen
+                                  {r.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR
+                                    ? `Frozen (Dues ≥ ₹${RETAILER_FREEZE_DUES_THRESHOLD_INR})`
+                                    : 'Weekly Frozen'}
                                 </span>
                               )}
                               {r.offers_delivery && (
@@ -602,6 +823,25 @@ export function AdminApp({
                             >
                               {r.refusals_last_24h}
                             </span>
+                            {(() => {
+                              const penaltyTotal = (data?.refusal_logs ?? [])
+                                .filter((l) => l.retailer_room === r.room_number)
+                                .reduce(
+                                  (sum, l) =>
+                                    sum +
+                                    (typeof l.penalty_inr === 'number'
+                                      ? l.penalty_inr
+                                      : l.reason === 'not_responding'
+                                        ? 0
+                                        : RETAILER_OUT_OF_STOCK_PENALTY_INR),
+                                  0
+                                );
+                              return penaltyTotal > 0 ? (
+                                <p className="text-[11px] font-bold text-red-600 dark:text-red-400">
+                                  Penalties: ₹{penaltyTotal}
+                                </p>
+                              ) : null;
+                            })()}
                           </td>
                           <td className="py-3 pr-3 text-[11px] text-[var(--hd-text-secondary)]">
                             {tempClosed
@@ -732,6 +972,248 @@ export function AdminApp({
               </div>
             </section>
 
+            {/* Out-of-Stock Refusals & ₹10 Penalties */}
+            <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-black">
+                  Out-of-Stock Refusals &amp; ₹{RETAILER_OUT_OF_STOCK_PENALTY_INR} Penalties ({data?.refusal_logs.length ?? 0})
+                </h2>
+                <span className="text-[11px] text-[var(--hd-text-secondary)]">
+                  Credit deducted first, remainder added to Unpaid Dues
+                </span>
+              </div>
+              {!data?.refusal_logs || data.refusal_logs.length === 0 ? (
+                <p className="mt-2 text-xs text-[var(--hd-text-secondary)]">
+                  No confirmed-order refusals or out-of-stock incidents logged.
+                </p>
+              ) : (
+                <div className="mt-2.5 space-y-2 text-xs">
+                  {data.refusal_logs.slice(0, 20).map((log) => {
+                    const penalty =
+                      typeof log.penalty_inr === 'number'
+                        ? log.penalty_inr
+                        : log.reason === 'not_responding'
+                          ? 0
+                          : RETAILER_OUT_OF_STOCK_PENALTY_INR;
+                    const sellerRow = data.retailers.find(
+                      (r) => r.room_number === log.retailer_room
+                    );
+                    return (
+                      <div
+                        key={log.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-3 py-2"
+                      >
+                        <div>
+                          <p className="font-bold">
+                            Room {log.retailer_room} • Order{' '}
+                            <span className="font-mono">{log.order_id}</span>
+                          </p>
+                          <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                            {log.reason === 'not_responding'
+                              ? 'Seller not responding'
+                              : 'Confirmed order marked out-of-stock'}
+                            {sellerRow
+                              ? ` • Current Dues: ₹${sellerRow.unpaid_dues_inr}, Credit: ₹${sellerRow.credit_balance_inr}`
+                              : ''}{' '}
+                            • {formatISTDateTime(log.created_at)}
+                          </p>
+                        </div>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
+                            penalty > 0
+                              ? 'bg-red-600 text-white'
+                              : 'bg-[var(--hd-surface)] text-[var(--hd-text-secondary)]'
+                          }`}
+                        >
+                          {penalty > 0
+                            ? `₹${penalty} OOS Penalty`
+                            : '₹0 Penalty'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Customer Service: Room Lookup & Reassignment */}
+            <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-black">
+                    Customer Service: Room Lookup &amp; Reassignment
+                  </h2>
+                  <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                    Search any room, mobile number, name, or device ID to fix a
+                    wrong room number, transfer ownership, or release a room
+                    across retailers &amp; consumers.
+                  </p>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-bold text-[var(--hd-text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={releaseConflictingConsumer}
+                    onChange={(e) =>
+                      setReleaseConflictingConsumer(e.target.checked)
+                    }
+                    className="h-3.5 w-3.5 rounded border-[var(--hd-border)] accent-[#0C831F] dark:accent-[#06B6D4]"
+                  />
+                  Release conflicting consumer claim if target room is occupied
+                </label>
+              </div>
+
+              <div className="mt-3">
+                <input
+                  type="search"
+                  placeholder="Look up room number, mobile, seller/buyer name, or device ID..."
+                  aria-label="Look up room or user"
+                  value={roomLookupQuery}
+                  onChange={(e) => setRoomLookupQuery(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                />
+              </div>
+
+              {(() => {
+                const q = roomLookupQuery.trim().toLowerCase();
+                const roomEntries = [
+                  ...(data?.retailers ?? []).map((r) => ({
+                    role: 'retailer' as const,
+                    draftKey: `retailer::${r.room_number}`,
+                    targetId: r.room_number,
+                    roomNumber: r.room_number,
+                    displayName: r.seller_name,
+                    phoneNumber: r.phone_number ?? null,
+                    secondary: `${r.upi_id} • ${r.completed_orders_count} orders`,
+                  })),
+                  ...(data?.consumers ?? []).map((c) => ({
+                    role: 'consumer' as const,
+                    draftKey: `consumer::${c.device_id}`,
+                    targetId: c.device_id,
+                    roomNumber: c.room_number ?? null,
+                    displayName: c.display_name || 'Buyer Account',
+                    phoneNumber: c.phone_number ?? null,
+                    secondary: c.device_id,
+                  })),
+                ].filter((entry) => {
+                  if (!q) return true;
+                  return [
+                    entry.roomNumber ?? '',
+                    entry.displayName,
+                    entry.phoneNumber ?? '',
+                    entry.secondary,
+                    entry.role,
+                  ].some((val) => val.toLowerCase().includes(q));
+                });
+
+                if (roomEntries.length === 0) {
+                  return (
+                    <p className="mt-3 text-xs text-[var(--hd-text-secondary)]">
+                      No matching retailers, consumers, or rooms found for &ldquo;
+                      {roomLookupQuery.trim()}&rdquo;.
+                    </p>
+                  );
+                }
+
+                return (
+                  <div className="mt-3 max-h-96 space-y-2 overflow-y-auto pr-1 text-xs">
+                    {roomEntries.map((entry) => {
+                      const draftVal = reassignDrafts[entry.draftKey] ?? '';
+                      return (
+                        <div
+                          key={entry.draftKey}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-3 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
+                                  entry.role === 'retailer'
+                                    ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                                    : 'bg-[#0C831F]/15 text-[#0C831F] dark:bg-[#06B6D4]/20 dark:text-[#06B6D4]'
+                                }`}
+                              >
+                                {entry.role}
+                              </span>
+                              <span className="font-mono font-black">
+                                {entry.roomNumber
+                                  ? `Room ${entry.roomNumber}`
+                                  : 'Unassigned Room'}
+                              </span>
+                              <span className="font-bold">
+                                ({entry.displayName})
+                              </span>
+                            </div>
+                            <p className="mt-0.5 font-mono text-[11px] text-[var(--hd-text-secondary)]">
+                              {entry.phoneNumber || 'No phone'} • {entry.secondary}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="text"
+                              placeholder="New room (e.g. 611)"
+                              aria-label={`New room for ${entry.displayName}`}
+                              value={draftVal}
+                              onChange={(e) =>
+                                setReassignDrafts((prev) => ({
+                                  ...prev,
+                                  [entry.draftKey]: e.target.value,
+                                }))
+                              }
+                              className="w-32 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-1.5 font-mono text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                            />
+                            <button
+                              type="button"
+                              disabled={busy || !draftVal.trim()}
+                              onClick={async () => {
+                                const targetRoom = draftVal.trim();
+                                await runAction(
+                                  {
+                                    action: 'admin_reassign_room',
+                                    target_type: entry.role,
+                                    target_id: entry.targetId,
+                                    new_room_number: targetRoom,
+                                    release_conflicting_consumer:
+                                      releaseConflictingConsumer,
+                                  },
+                                  `Reassigned ${entry.role} (${entry.displayName}) to Room ${targetRoom.toUpperCase()}.`
+                                );
+                                setReassignDrafts((prev) => ({
+                                  ...prev,
+                                  [entry.draftKey]: '',
+                                }));
+                              }}
+                              className="rounded-lg bg-[#0C831F] px-2.5 py-1.5 font-extrabold text-white disabled:opacity-40 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                            >
+                              Reassign Room
+                            </button>
+                            {entry.role === 'consumer' && entry.roomNumber && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  runAction(
+                                    {
+                                      action: 'admin_release_consumer_room',
+                                      device_id: entry.targetId,
+                                    },
+                                    `Released Room ${entry.roomNumber} from consumer ${entry.phoneNumber || entry.targetId}.`
+                                  )
+                                }
+                                className="rounded-lg border border-red-400/60 bg-[var(--hd-danger-soft)] px-2.5 py-1.5 font-bold text-red-700 disabled:opacity-40 dark:text-red-300"
+                              >
+                                Release Room
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </section>
+
             {/* Buyer Accounts Moderation */}
             <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
               <div className="flex items-center justify-between">
@@ -763,6 +1245,11 @@ export function AdminApp({
                             <span className="font-mono font-black">
                               {c.phone_number || 'Unverified Device'}
                             </span>
+                            {c.room_number && (
+                              <span className="rounded-full bg-[#0C831F]/15 px-2 py-0.5 font-mono text-[10px] font-black text-[#0C831F] dark:bg-[#06B6D4]/20 dark:text-[#06B6D4]">
+                                Room {c.room_number}
+                              </span>
+                            )}
                             <span className="font-mono text-[11px] text-[var(--hd-text-secondary)]">
                               ({c.device_id})
                             </span>
@@ -1175,6 +1662,209 @@ export function AdminApp({
                     </div>
                   );
                 })}
+              </div>
+            </section>
+
+            {/* Spin Wheel & Streak Reward Settings */}
+            <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-black">
+                    Spin Wheel &amp; Streak Reward Settings
+                  </h2>
+                  <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                    Configure the active prize title and win probability % for
+                    20-order streak spins (most spins land on No Reward when
+                    odds are low).
+                  </p>
+                </div>
+                <span className="rounded-full bg-[#0C831F]/10 px-2.5 py-1 font-mono text-[11px] font-extrabold text-[#0C831F] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]">
+                  Win: {data?.spin_settings?.win_probability_pct ?? 10}% • No
+                  Reward: {100 - (data?.spin_settings?.win_probability_pct ?? 10)}
+                  %
+                </span>
+              </div>
+
+              <form
+                onSubmit={handleSaveSpinSettings}
+                className="mt-3 grid grid-cols-1 gap-2.5 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/60 p-3 sm:grid-cols-12"
+              >
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="admin-spin-reward-title"
+                    className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
+                  >
+                    Active Reward Title
+                  </label>
+                  <input
+                    id="admin-spin-reward-title"
+                    type="text"
+                    required
+                    placeholder="e.g. ₹50 Snack Voucher"
+                    value={spinTitleDraft}
+                    onChange={(e) => {
+                      spinDirtyRef.current = true;
+                      setSpinTitleDraft(e.target.value);
+                    }}
+                    className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-3 py-2 text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label
+                    htmlFor="admin-spin-reward-desc"
+                    className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
+                  >
+                    Reward Description (Optional)
+                  </label>
+                  <input
+                    id="admin-spin-reward-desc"
+                    type="text"
+                    placeholder="Optional prize details"
+                    value={spinDescDraft}
+                    onChange={(e) => {
+                      spinDirtyRef.current = true;
+                      setSpinDescDraft(e.target.value);
+                    }}
+                    className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-3 py-2 text-xs font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label
+                    htmlFor="admin-spin-win-pct"
+                    className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
+                  >
+                    Win Probability (%)
+                  </label>
+                  <div className="mt-1 flex items-center gap-1.5">
+                    <input
+                      id="admin-spin-win-pct"
+                      type="number"
+                      min={0}
+                      max={100}
+                      required
+                      value={spinPctDraft}
+                      onChange={(e) => {
+                        spinDirtyRef.current = true;
+                        setSpinPctDraft(e.target.value);
+                      }}
+                      className="w-20 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-2 font-mono text-xs font-black outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busy || !spinTitleDraft.trim()}
+                      className="flex-1 rounded-xl bg-[#0C831F] px-3 py-2 text-xs font-extrabold text-white disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 sm:col-span-12">
+                  <span className="text-[10px] font-bold uppercase text-[var(--hd-text-secondary)]">
+                    Quick Odds:
+                  </span>
+                  {[5, 10, 15, 25].map((pctOption) => (
+                    <button
+                      key={pctOption}
+                      type="button"
+                      onClick={() => {
+                        spinDirtyRef.current = true;
+                        setSpinPctDraft(String(pctOption));
+                      }}
+                      className={`rounded-lg border px-2 py-0.5 text-[11px] font-bold ${
+                        Number(spinPctDraft) === pctOption
+                          ? 'border-[#0C831F] bg-[#0C831F]/15 text-[#0C831F] dark:border-[#06B6D4] dark:bg-[#06B6D4]/20 dark:text-[#06B6D4]'
+                          : 'border-[var(--hd-border)] bg-[var(--hd-surface)] text-[var(--hd-text-secondary)]'
+                      }`}
+                    >
+                      {pctOption}% Win ({100 - pctOption}% No Reward)
+                    </button>
+                  ))}
+                </div>
+              </form>
+
+              <div className="mt-3">
+                <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--hd-text-secondary)]">
+                  Recent Spins &amp; Won Rewards Log (
+                  {data?.spin_claims?.length ?? 0})
+                </p>
+                {!data?.spin_claims || data.spin_claims.length === 0 ? (
+                  <p className="mt-1.5 text-xs text-[var(--hd-text-secondary)]">
+                    No streak wheel spins recorded yet.
+                  </p>
+                ) : (
+                  <div className="mt-2 space-y-2 text-xs">
+                    {data.spin_claims.slice(0, 25).map((spin) => (
+                      <div
+                        key={spin.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
+                                spin.outcome === 'win'
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-[var(--hd-surface)] text-[var(--hd-text-secondary)]'
+                              }`}
+                            >
+                              {spin.outcome === 'win' ? 'Reward Won' : 'No Reward'}
+                            </span>
+                            <span className="font-bold">
+                              {spin.outcome === 'win'
+                                ? spin.reward_title
+                                : 'No Reward'}
+                            </span>
+                            <span className="font-mono text-[11px] text-[var(--hd-text-secondary)]">
+                              ({spin.win_probability_pct}% odds)
+                            </span>
+                          </div>
+                          <p className="mt-0.5 font-mono text-[11px] text-[var(--hd-text-secondary)]">
+                            {spin.consumer_room
+                              ? `Room ${spin.consumer_room}`
+                              : 'No room'}{' '}
+                            • {spin.consumer_phone || spin.device_id} •{' '}
+                            {formatISTDateTime(spin.created_at)}
+                            {spin.fulfilled_at
+                              ? ` • Fulfilled ${formatISTDateTime(spin.fulfilled_at)}`
+                              : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
+                              spin.status === 'fulfilled'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-cyan-500/20 dark:text-cyan-300'
+                                : spin.status === 'pending'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                  : 'bg-[var(--hd-surface)] text-[var(--hd-text-secondary)]'
+                            }`}
+                          >
+                            {spin.status === 'no_reward' ? 'closed' : spin.status}
+                          </span>
+                          {spin.outcome === 'win' && spin.status === 'pending' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                runAction(
+                                  {
+                                    action: 'fulfill_spin_reward',
+                                    claim_id: spin.id,
+                                  },
+                                  `Marked "${spin.reward_title}" reward fulfilled.`
+                                )
+                              }
+                              className="rounded-lg bg-[#0C831F] px-2.5 py-1.5 font-extrabold text-white disabled:opacity-40 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                            >
+                              Mark Fulfilled
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </section>
 
