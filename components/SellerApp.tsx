@@ -77,6 +77,7 @@ export function SellerApp() {
   const [pinInput, setPinInput] = useState('');
   const [regRoom, setRegRoom] = useState('');
   const [regPhone, setRegPhone] = useState('');
+  const [regReason, setRegReason] = useState('');
   const [pendingRequestRoom, setPendingRequestRoom] = useState<string | null>(
     null
   );
@@ -541,6 +542,7 @@ export function SellerApp() {
         body: JSON.stringify({
           room_number: normalizedRegRoom,
           phone_number: regPhone.trim(),
+          reason: regReason.trim() || undefined,
         }),
       });
       const json = await res.json();
@@ -555,6 +557,7 @@ export function SellerApp() {
       setPendingRequestRoom(submittedRoom);
       setRegRoom('');
       setRegPhone('');
+      setRegReason('');
       setMessage({
         type: 'info',
         text: `Request sent for Room ${submittedRoom}. Waiting for Admin offline phone verification & approval.`,
@@ -1405,6 +1408,24 @@ export function SellerApp() {
                       1 retailer account per mobile number. Admin will verify
                       offline before approving.
                     </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reg-reason"
+                      className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                    >
+                      Store / Request Details (Optional)
+                    </label>
+                    <input
+                      id="reg-reason"
+                      type="text"
+                      maxLength={140}
+                      placeholder="e.g. Late-night snacks & drinks in Room 611A"
+                      value={regReason}
+                      onChange={(e) => setRegReason(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                    />
                   </div>
 
                   <button

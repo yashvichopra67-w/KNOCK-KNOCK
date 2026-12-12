@@ -91,23 +91,29 @@ export function AdminApp({
       setData(null);
       return;
     }
-    if (res.ok) {
-      const json: AdminPayload = await res.json();
-      setData(json);
-      setPriceDrafts((prev) => {
-        const next = { ...prev };
-        for (const p of json.products) {
-          if (next[p.id] === undefined) {
-            next[p.id] = String(p.uniform_price_inr);
-          }
-        }
-        return next;
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      setStatusMsg({
+        type: 'error',
+        text: errJson.error ?? 'Failed to load Admin dashboard.',
       });
-      if (!spinDirtyRef.current && json.spin_settings) {
-        setSpinTitleDraft(json.spin_settings.reward_title);
-        setSpinDescDraft(json.spin_settings.reward_description);
-        setSpinPctDraft(String(json.spin_settings.win_probability_pct));
+      return;
+    }
+    const json: AdminPayload = await res.json();
+    setData(json);
+    setPriceDrafts((prev) => {
+      const next = { ...prev };
+      for (const p of json.products) {
+        if (next[p.id] === undefined) {
+          next[p.id] = String(p.uniform_price_inr);
+        }
       }
+      return next;
+    });
+    if (!spinDirtyRef.current && json.spin_settings) {
+      setSpinTitleDraft(json.spin_settings.reward_title);
+      setSpinDescDraft(json.spin_settings.reward_description);
+      setSpinPctDraft(String(json.spin_settings.win_probability_pct));
     }
   }, [authenticated]);
 
@@ -115,9 +121,19 @@ export function AdminApp({
     if (!authenticated) return;
     const initial = setTimeout(() => void loadAdmin(), 0);
     const poll = setInterval(() => void loadAdmin(), 5000);
+    const handleFocus = () => void loadAdmin();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadAdmin();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       clearTimeout(initial);
       clearInterval(poll);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [authenticated, loadAdmin]);
 
@@ -308,6 +324,10 @@ export function AdminApp({
 
   const activeOrdersCount =
     data?.recent_orders.filter((o) => o.order.status === 'active').length ?? 0;
+  const allRetailerRequests = data?.retailer_requests ?? [];
+  const pendingRetailerRequests = allRetailerRequests.filter(
+    (r) => r.status === 'pending'
+  );
   const completedOrdersCount =
     data?.retailers.reduce((sum, r) => sum + r.completed_orders_count, 0) ?? 0;
   const totalUnpaidDues =
@@ -429,7 +449,7 @@ export function AdminApp({
             )}
 
             {/* Live Retailer Verification Requests Pop-Up / Alert Panel */}
-            {(data?.retailer_requests?.length ?? 0) > 0 && (
+            {pendingRetailerRequests.length > 0 && (
               <aside
                 role="alertdialog"
                 aria-label="Retailer Verification Requests"
@@ -440,7 +460,7 @@ export function AdminApp({
                     <span className="inline-flex h-2.5 w-2.5 animate-ping rounded-full bg-[#0C831F] dark:bg-[#06B6D4]" />
                     <h2 className="text-sm font-black text-[var(--hd-text)]">
                       Retailer Verification Requests (
-                      {data?.retailer_requests?.length ?? 0})
+                      {pendingRetailerRequests.length})
                     </h2>
                   </div>
                   <span className="rounded-full bg-[#0C831F]/15 px-2 py-0.5 text-[10px] font-black uppercase text-[#0C831F] dark:bg-[#06B6D4]/20 dark:text-[#06B6D4]">
@@ -448,11 +468,11 @@ export function AdminApp({
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
-                  Verify applicant offline by phone before accepting.
+                  Verify applicant offline by phone before approving.
                 </p>
 
                 <div className="mt-3 max-h-72 space-y-2 overflow-y-auto pr-0.5">
-                  {data?.retailer_requests?.map((req) => (
+                  {pendingRetailerRequests.map((req) => (
                     <div
                       key={req.id}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] p-3 text-xs"
@@ -467,6 +487,11 @@ export function AdminApp({
                         <p className="mt-0.5 font-mono text-[11px] font-bold text-[var(--hd-text-secondary)]">
                           Mobile: {req.phone_number}
                         </p>
+                        {req.reason && (
+                          <p className="mt-0.5 text-[11px] text-[var(--hd-text)]">
+                            Note: {req.reason}
+                          </p>
+                        )}
                         <p className="text-[10px] text-[var(--hd-text-secondary)]">
                           Requested {formatISTDateTime(req.created_at)}
                         </p>
@@ -486,7 +511,7 @@ export function AdminApp({
                           }
                           className="rounded-xl bg-[#0C831F] px-3 py-1.5 text-xs font-extrabold text-white transition hover:opacity-90 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                         >
-                          Accept
+                          Approve
                         </button>
                         <button
                           type="button"
@@ -494,15 +519,15 @@ export function AdminApp({
                           onClick={() =>
                             runAction(
                               {
-                                action: 'decline_retailer_request',
+                                action: 'reject_retailer_request',
                                 request_id: req.id,
                               },
-                              `Declined and removed request for Room ${req.room_number}.`
+                              `Rejected and removed request for Room ${req.room_number}.`
                             )
                           }
                           className="rounded-xl border border-red-500/60 bg-[var(--hd-danger-soft)] px-3 py-1.5 text-xs font-extrabold text-red-700 transition hover:opacity-90 disabled:opacity-50 dark:text-red-300"
                         >
-                          Decline
+                          Reject
                         </button>
                       </div>
                     </div>
@@ -542,6 +567,132 @@ export function AdminApp({
                   <p className="mt-1 text-2xl font-black">{kpi.value}</p>
                 </div>
               ))}
+            </section>
+
+            {/* In-Page Retailer Permission / Verification Requests Queue */}
+            <section
+              aria-label="Retailer Permission and Verification Requests"
+              className={`rounded-2xl border p-4 shadow-xs ${
+                pendingRetailerRequests.length > 0
+                  ? 'border-[#0C831F] bg-[var(--hd-surface)] dark:border-[#06B6D4]'
+                  : 'border-[var(--hd-border)] bg-[var(--hd-surface)]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-black">
+                    Retailer Permission / Verification Requests
+                  </h2>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
+                      pendingRetailerRequests.length > 0
+                        ? 'bg-[#0C831F] text-white dark:bg-[#06B6D4] dark:text-[#0B1120]'
+                        : 'bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
+                    }`}
+                  >
+                    {pendingRetailerRequests.length} Pending
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void loadAdmin()}
+                  className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-3 py-1.5 text-xs font-bold text-[var(--hd-text)] hover:opacity-85 disabled:opacity-50"
+                >
+                  Refresh Requests
+                </button>
+              </div>
+              <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
+                Auto-refreshes every 5 seconds and on tab focus. Approve or
+                reject new retailer onboarding permissions below.
+              </p>
+
+              {allRetailerRequests.length === 0 ? (
+                <p className="mt-3 rounded-xl border border-dashed border-[var(--hd-border)] p-3 text-xs text-[var(--hd-text-secondary)]">
+                  No retailer verification requests submitted yet.
+                </p>
+              ) : (
+                <div className="mt-3 space-y-2 text-xs">
+                  {allRetailerRequests.map((req) => (
+                    <div
+                      key={req.id}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 ${
+                        req.status === 'pending'
+                          ? 'border-[#0C831F]/40 bg-[#0C831F]/5 dark:border-[#06B6D4]/40 dark:bg-[#06B6D4]/10'
+                          : 'border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/60'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-sm font-black">
+                            Room {req.room_number}
+                          </span>
+                          <span className="font-mono text-xs font-bold text-[var(--hd-text-secondary)]">
+                            {req.phone_number}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${
+                              req.status === 'approved'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-cyan-500/20 dark:text-cyan-300'
+                                : req.status === 'pending'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                  : 'bg-red-100 text-red-800 dark:bg-red-500/20 dark:text-red-300'
+                            }`}
+                          >
+                            {req.status}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[var(--hd-text-secondary)]">
+                          {req.reason?.trim()
+                            ? `Reason: ${req.reason} • `
+                            : 'New retailer onboarding request • '}
+                          Requested {formatISTDateTime(req.created_at)}
+                          {req.reviewed_at
+                            ? ` • Reviewed ${formatISTDateTime(req.reviewed_at)}`
+                            : ''}
+                        </p>
+                      </div>
+
+                      {req.status === 'pending' && (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              runAction(
+                                {
+                                  action: 'approve_retailer_request',
+                                  request_id: req.id,
+                                },
+                                `Approved Room ${req.room_number}! Retailer permissions activated.`
+                              )
+                            }
+                            className="rounded-xl bg-[#0C831F] px-3 py-1.5 text-xs font-extrabold text-white transition hover:opacity-90 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              runAction(
+                                {
+                                  action: 'reject_retailer_request',
+                                  request_id: req.id,
+                                },
+                                `Rejected and removed request for Room ${req.room_number}.`
+                              )
+                            }
+                            className="rounded-xl border border-red-500/60 bg-[var(--hd-danger-soft)] px-3 py-1.5 text-xs font-extrabold text-red-700 transition hover:opacity-90 disabled:opacity-50 dark:text-red-300"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
 
             {/* SMS Sender Numbers Management */}

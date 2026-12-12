@@ -27,10 +27,15 @@ export async function GET(req: NextRequest) {
 
   try {
     const data = await getEngine().getAdminDashboardData();
-    return NextResponse.json({
-      ...data,
-      server_time: new Date().toISOString(),
-    });
+    return NextResponse.json(
+      {
+        ...data,
+        server_time: new Date().toISOString(),
+      },
+      {
+        headers: { 'Cache-Control': 'no-store, max-age=0' },
+      }
+    );
   } catch (err) {
     return jsonError(err);
   }
@@ -160,7 +165,8 @@ export async function POST(req: NextRequest) {
         );
         return NextResponse.json(result);
       }
-      case 'decline_retailer_request': {
+      case 'decline_retailer_request':
+      case 'reject_retailer_request': {
         const result = await engine.declineRetailerVerificationRequest(
           String(body.request_id ?? '')
         );

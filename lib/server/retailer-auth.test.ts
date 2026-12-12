@@ -1109,4 +1109,108 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     );
     expect(catRes.status).toBe(200);
   });
+
+  it('persists retailer verification requests with reason, enforces cross-role uniqueness, exposes pending+recent history with no-store on /api/admin, and supports Approve/Reject', async () => {
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+
+    // Consumer already registered to 615A blocks retailer verification request for 615A
+    await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
+      phone_number: '9777111222',
+      room_number: '615A',
+    });
+    const blockedByConsumerRes = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: '615A',
+        phone_number: '9777111333',
+        reason: 'Snacks counter',
+      })
+    );
+    expect(blockedByConsumerRes.status).toBe(400);
+
+    // Valid permission request with reason is persisted and immediately visible on /api/admin
+    const req1Res = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: '702b',
+        phone_number: '9777111444',
+        reason: 'Late-night noodles & drinks',
+      })
+    );
+    expect(req1Res.status).toBe(201);
+    const req1Json = await req1Res.json();
+    expect(req1Json.request.room_number).toBe('702B');
+    expect(req1Json.request.reason).toBe('Late-night noodles & drinks');
+    expect(req1Json.request.status).toBe('pending');
+
+    const adminListRes = await adminGet(
+      new NextRequest('http://localhost:3000/api/admin', {
+        headers: { cookie: adminCookie },
+      })
+    );
+    expect(adminListRes.status).toBe(200);
+    expect(adminListRes.headers.get('cache-control')).toContain('no-store');
+    const adminListJson = await adminListRes.json();
+    expect(adminListJson.retailer_requests).toHaveLength(1);
+    expect(adminListJson.retailer_requests[0].reason).toBe(
+      'Late-night noodles & drinks'
+    );
+
+    // Approve 702B -> stays visible in recent history as approved & grants PIN setup
+    const approveRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        { action: 'approve_retailer_request', request_id: req1Json.request.id },
+        { cookie: adminCookie }
+      )
+    );
+    expect(approveRes.status).toBe(200);
+
+    // Submit a 2nd request 703C and test reject_retailer_request alias
+    const req2Res = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: '703C',
+        phone_number: '9777111555',
+      })
+    );
+    expect(req2Res.status).toBe(201);
+    const req2Json = await req2Res.json();
+
+    const adminAfterBoth = await (
+      await adminGet(
+        new NextRequest('http://localhost:3000/api/admin', {
+          headers: { cookie: adminCookie },
+        })
+      )
+    ).json();
+    // Pending request 703C is sorted first, followed by approved 702B
+    expect(adminAfterBoth.retailer_requests).toHaveLength(2);
+    expect(adminAfterBoth.retailer_requests[0].room_number).toBe('703C');
+    expect(adminAfterBoth.retailer_requests[0].status).toBe('pending');
+    expect(adminAfterBoth.retailer_requests[1].room_number).toBe('702B');
+    expect(adminAfterBoth.retailer_requests[1].status).toBe('approved');
+
+    const rejectRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        { action: 'reject_retailer_request', request_id: req2Json.request.id },
+        { cookie: adminCookie }
+      )
+    );
+    expect(rejectRes.status).toBe(200);
+
+    // Verify 0009 SQL migration defines SECURITY DEFINER RPCs
+    const migration0009 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0009_retailer_verification_requests_rpcs.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0009).toContain('submit_retailer_verification_request');
+    expect(migration0009).toContain('list_retailer_verification_requests');
+    expect(migration0009).toContain('approve_retailer_verification_request');
+    expect(migration0009).toContain('decline_retailer_verification_request');
+    expect(migration0009).toContain('SECURITY DEFINER');
+  });
 });

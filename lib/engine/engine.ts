@@ -2168,19 +2168,23 @@ export class HostelDropEngine {
   async submitRetailerVerificationRequest(input: {
     room_number: string;
     phone_number: string;
+    reason?: string;
   }): Promise<RetailerVerificationRequest> {
     const roomNumber = normalizeRetailerApplicationRoom(input.room_number);
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const reason = (input.reason ?? '').trim();
     const nowIso = toIso(this.nowMs());
 
     return this.repository.runInTransaction(async (store) => {
       const existingRetailer = await store.getRetailerByRoom(roomNumber);
       const existingRequest =
         await store.getRetailerVerificationRequestByRoom(roomNumber);
+      const existingConsumer = await store.getConsumerByRoom(roomNumber);
 
       if (
         existingRetailer ||
-        (existingRequest && existingRequest.status !== 'declined')
+        (existingRequest && existingRequest.status !== 'declined') ||
+        (existingConsumer && existingConsumer.phone_number !== phoneNumber)
       ) {
         throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
       }
@@ -2206,6 +2210,7 @@ export class HostelDropEngine {
         id: generateId('rreq'),
         room_number: roomNumber,
         phone_number: phoneNumber,
+        reason,
         status: 'pending',
         created_at: nowIso,
         reviewed_at: null,
@@ -2264,7 +2269,11 @@ export class HostelDropEngine {
       }
 
       const existingRetailer = await store.getRetailerByRoom(req.room_number);
-      if (existingRetailer) {
+      const existingConsumer = await store.getConsumerByRoom(req.room_number);
+      if (
+        existingRetailer ||
+        (existingConsumer && existingConsumer.phone_number !== req.phone_number)
+      ) {
         throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
       }
 
@@ -2770,8 +2779,16 @@ export class HostelDropEngine {
         store.listSmsSenderNumbers(),
         store.getSpinRewardSettings(),
         store.listSpinRewardClaims(),
-        store.listRetailerVerificationRequests('pending'),
+        store.listRetailerVerificationRequests(),
       ]);
+
+      const sortedRequests = [...retailerRequests].sort((a, b) => {
+        if (a.status === 'pending' && b.status !== 'pending') return -1;
+        if (a.status !== 'pending' && b.status === 'pending') return 1;
+        return (
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+        );
+      });
 
       const refusalCount24h = new Map<string, number>();
       for (const log of refusalLogs) {
@@ -2807,7 +2824,7 @@ export class HostelDropEngine {
 
       return {
         retailers: adminRetailers,
-        retailer_requests: retailerRequests,
+        retailer_requests: sortedRequests,
         consumers: consumers.sort((a, b) =>
           (a.phone_number ?? a.device_id).localeCompare(
             b.phone_number ?? b.device_id

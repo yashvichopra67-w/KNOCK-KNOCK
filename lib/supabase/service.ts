@@ -1057,26 +1057,59 @@ export class SupabaseHostelDropService {
   async submitRetailerVerificationRequest(input: {
     room_number: string;
     phone_number: string;
+    reason?: string;
   }): Promise<RetailerVerificationRequest> {
     const roomNumber = normalizeRetailerApplicationRoom(input.room_number);
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const reason = (input.reason ?? '').trim();
     const supabase = getSupabaseAdminClient();
+    const requestId = generateId('rreq');
 
-    const [{ data: existingRetailer }, { data: existingReq }] = await Promise.all([
-      supabase
-        .from('retailers')
-        .select('room_number')
-        .ilike('room_number', roomNumber)
-        .maybeSingle(),
-      supabase
-        .from('retailer_verification_requests')
-        .select('*')
-        .ilike('room_number', roomNumber)
-        .neq('status', 'declined')
-        .maybeSingle(),
-    ]);
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'submit_retailer_verification_request',
+      {
+        p_id: requestId,
+        p_room_number: roomNumber,
+        p_phone_number: phoneNumber,
+        p_reason: reason,
+      }
+    );
+    if (!rpcError && rpcData) {
+      return rpcData as RetailerVerificationRequest;
+    }
+    if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
 
-    if (existingRetailer || existingReq) {
+    const [{ data: existingRetailer }, { data: existingReq }, { data: existingConsumer }] =
+      await Promise.all([
+        supabase
+          .from('retailers')
+          .select('room_number')
+          .ilike('room_number', roomNumber)
+          .maybeSingle(),
+        supabase
+          .from('retailer_verification_requests')
+          .select('*')
+          .ilike('room_number', roomNumber)
+          .neq('status', 'declined')
+          .maybeSingle(),
+        supabase
+          .from('consumer_devices')
+          .select('phone_number')
+          .ilike('room_number', roomNumber)
+          .maybeSingle(),
+      ]);
+
+    if (
+      existingRetailer ||
+      existingReq ||
+      (existingConsumer && existingConsumer.phone_number !== phoneNumber)
+    ) {
       throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
     }
 
@@ -1109,9 +1142,10 @@ export class SupabaseHostelDropService {
 
     const nowIso = new Date().toISOString();
     const row: RetailerVerificationRequest = {
-      id: generateId('rreq'),
+      id: requestId,
       room_number: roomNumber,
       phone_number: phoneNumber,
+      reason,
       status: 'pending',
       created_at: nowIso,
       reviewed_at: null,
@@ -1122,6 +1156,17 @@ export class SupabaseHostelDropService {
       .insert(row)
       .select('*')
       .single();
+    if (error && error.message.includes('reason')) {
+      const { reason: _omittedReason, ...legacyRow } = row;
+      void _omittedReason;
+      const retry = await supabase
+        .from('retailer_verification_requests')
+        .insert(legacyRow)
+        .select('*')
+        .single();
+      if (retry.error) throw new Error(retry.error.message);
+      return retry.data as RetailerVerificationRequest;
+    }
     if (error) throw new Error(error.message);
     return data as RetailerVerificationRequest;
   }
@@ -1175,6 +1220,24 @@ export class SupabaseHostelDropService {
     retailer: PublicRetailerView;
   }> {
     const supabase = getSupabaseAdminClient();
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'approve_retailer_verification_request',
+      { p_request_id: requestId }
+    );
+    if (!rpcError && rpcData) {
+      return rpcData as {
+        request: RetailerVerificationRequest;
+        retailer: PublicRetailerView;
+      };
+    }
+    if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
+
     const { data: reqRow, error: reqErr } = await supabase
       .from('retailer_verification_requests')
       .select('*')
@@ -1187,6 +1250,41 @@ export class SupabaseHostelDropService {
       throw new EngineError(
         'RETAILER_NOT_FOUND',
         'Pending retailer verification request not found.'
+      );
+    }
+
+    const [
+      { data: existingRetailer },
+      { data: existingConsumer },
+      { data: existingPhoneRetailer },
+    ] = await Promise.all([
+      supabase
+        .from('retailers')
+        .select('room_number')
+        .ilike('room_number', req.room_number)
+        .maybeSingle(),
+      supabase
+        .from('consumer_devices')
+        .select('phone_number')
+        .ilike('room_number', req.room_number)
+        .maybeSingle(),
+      supabase
+        .from('retailers')
+        .select('room_number')
+        .eq('phone_number', req.phone_number)
+        .maybeSingle(),
+    ]);
+
+    if (
+      existingRetailer ||
+      (existingConsumer && existingConsumer.phone_number !== req.phone_number)
+    ) {
+      throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
+    }
+    if (existingPhoneRetailer) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        `Mobile number ${req.phone_number} is already registered to Room ${existingPhoneRetailer.room_number}.`
       );
     }
 
@@ -1251,6 +1349,21 @@ export class SupabaseHostelDropService {
     room_number: string;
   }> {
     const supabase = getSupabaseAdminClient();
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'decline_retailer_verification_request',
+      { p_request_id: requestId }
+    );
+    if (!rpcError && rpcData) {
+      return rpcData as { removed_id: string; room_number: string };
+    }
+    if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
+
     const { data: reqRow, error: reqErr } = await supabase
       .from('retailer_verification_requests')
       .select('id, room_number')
@@ -1566,6 +1679,39 @@ export class SupabaseHostelDropService {
     return this.listSmsSenderNumbers();
   }
 
+  private async listRetailerVerificationRequestsForAdmin(): Promise<
+    RetailerVerificationRequest[]
+  > {
+    const supabase = getSupabaseAdminClient();
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'list_retailer_verification_requests'
+    );
+    if (!rpcError && Array.isArray(rpcData)) {
+      return rpcData as RetailerVerificationRequest[];
+    }
+
+    const { data, error } = await supabase
+      .from('retailer_verification_requests')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (error) {
+      if (
+        error.code === '42P01' ||
+        error.message.includes('does not exist')
+      ) {
+        return [];
+      }
+      throw new Error(error.message);
+    }
+    const rows = (data ?? []) as RetailerVerificationRequest[];
+    return rows.sort((a, b) => {
+      if (a.status === 'pending' && b.status !== 'pending') return -1;
+      if (a.status !== 'pending' && b.status === 'pending') return 1;
+      return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    });
+  }
+
   async getAdminDashboardData(): Promise<{
     retailers: AdminRetailerSummary[];
     retailer_requests: RetailerVerificationRequest[];
@@ -1593,7 +1739,7 @@ export class SupabaseHostelDropService {
       smsSenderNumbers,
       spinSettings,
       spinClaims,
-      { data: retailerRequests, error: reqsErr },
+      retailerRequests,
     ] = await Promise.all([
       supabase.from('retailers').select('*').order('room_number', { ascending: true }),
       supabase.from('consumer_devices').select('*'),
@@ -1626,11 +1772,7 @@ export class SupabaseHostelDropService {
       this.listSmsSenderNumbers(),
       this.getSpinRewardSettings(),
       this.listSpinRewardClaims(),
-      supabase
-        .from('retailer_verification_requests')
-        .select('*')
-        .eq('status', 'pending')
-        .order('created_at', { ascending: false }),
+      this.listRetailerVerificationRequestsForAdmin(),
     ]);
 
     if (retErr) throw new Error(retErr.message);
@@ -1640,7 +1782,6 @@ export class SupabaseHostelDropService {
     if (refErr) throw new Error(refErr.message);
     if (prodErr) throw new Error(prodErr.message);
     if (claimErr) throw new Error(claimErr.message);
-    if (reqsErr) throw new Error(reqsErr.message);
 
     const orderMap = new Map<string, Order>();
     for (const o of (orders ?? []) as Order[]) {
@@ -1704,7 +1845,7 @@ export class SupabaseHostelDropService {
 
     return {
       retailers: adminRetailers,
-      retailer_requests: (retailerRequests ?? []) as RetailerVerificationRequest[],
+      retailer_requests: retailerRequests,
       consumers: ((consumers ?? []) as ConsumerDevice[]).sort((a, b) =>
         (a.phone_number ?? a.device_id).localeCompare(
           b.phone_number ?? b.device_id

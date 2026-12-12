@@ -41,6 +41,7 @@ export interface RetailerVerificationRequest {
   id: string;
   room_number: string;
   phone_number: string;
+  reason?: string;
   status: RetailerRequestStatus;
   created_at: Timestamp;
   reviewed_at: Timestamp | null;

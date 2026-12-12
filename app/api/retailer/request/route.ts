@@ -6,7 +6,9 @@ export async function GET(req: NextRequest) {
   try {
     const roomNumber = req.nextUrl.searchParams.get('room_number') ?? '';
     const status = await getEngine().getRetailerRequestStatus(roomNumber);
-    return NextResponse.json(status);
+    return NextResponse.json(status, {
+      headers: { 'Cache-Control': 'no-store, max-age=0' },
+    });
   } catch (err) {
     return jsonError(err);
   }
@@ -14,7 +16,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    let body: { room_number?: unknown; phone_number?: unknown };
+    let body: { room_number?: unknown; phone_number?: unknown; reason?: unknown };
     try {
       body = await req.json();
     } catch {
@@ -27,6 +29,7 @@ export async function POST(req: NextRequest) {
     const request = await getEngine().submitRetailerVerificationRequest({
       room_number: String(body.room_number ?? ''),
       phone_number: String(body.phone_number ?? ''),
+      reason: typeof body.reason === 'string' ? body.reason : undefined,
     });
 
     return NextResponse.json({ request }, { status: 201 });
