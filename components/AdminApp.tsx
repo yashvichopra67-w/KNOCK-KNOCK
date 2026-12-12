@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ConsumerDevice,
   Product,
+  RetailerVerificationRequest,
   RewardClaim,
   SellerOrderView,
   SellerRefusalLog,
@@ -27,6 +28,7 @@ import { ProductTile } from './ProductTile';
 
 interface AdminPayload {
   retailers: AdminRetailerSummary[];
+  retailer_requests?: RetailerVerificationRequest[];
   consumers: ConsumerDevice[];
   flagged_orders: SellerOrderView[];
   recent_orders: SellerOrderView[];
@@ -385,7 +387,7 @@ export function AdminApp({
             {/* Top Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h1 className="text-xl font-black">HostelDrop Admin Console</h1>
+                <h1 className="text-xl font-black">KNOCK-KNOCK Admin Console</h1>
                 <p className="text-xs text-[var(--hd-text-secondary)]">
                   All timestamps shown in Asia/Kolkata (IST)
                 </p>
@@ -424,6 +426,89 @@ export function AdminApp({
               >
                 {statusMsg.text}
               </div>
+            )}
+
+            {/* Live Retailer Verification Requests Pop-Up / Alert Panel */}
+            {(data?.retailer_requests?.length ?? 0) > 0 && (
+              <aside
+                role="alertdialog"
+                aria-label="Retailer Verification Requests"
+                className="fixed bottom-4 right-4 left-4 z-50 ml-auto max-w-md rounded-2xl border-2 border-[#0C831F] bg-[var(--hd-surface)] p-4 shadow-2xl dark:border-[#06B6D4]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex h-2.5 w-2.5 animate-ping rounded-full bg-[#0C831F] dark:bg-[#06B6D4]" />
+                    <h2 className="text-sm font-black text-[var(--hd-text)]">
+                      Retailer Verification Requests (
+                      {data?.retailer_requests?.length ?? 0})
+                    </h2>
+                  </div>
+                  <span className="rounded-full bg-[#0C831F]/15 px-2 py-0.5 text-[10px] font-black uppercase text-[#0C831F] dark:bg-[#06B6D4]/20 dark:text-[#06B6D4]">
+                    Live Queue
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
+                  Verify applicant offline by phone before accepting.
+                </p>
+
+                <div className="mt-3 max-h-72 space-y-2 overflow-y-auto pr-0.5">
+                  {data?.retailer_requests?.map((req) => (
+                    <div
+                      key={req.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] p-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-black text-[var(--hd-text)]">
+                          Room{' '}
+                          <span className="font-mono text-[#0C831F] dark:text-[#06B6D4]">
+                            {req.room_number}
+                          </span>
+                        </p>
+                        <p className="mt-0.5 font-mono text-[11px] font-bold text-[var(--hd-text-secondary)]">
+                          Mobile: {req.phone_number}
+                        </p>
+                        <p className="text-[10px] text-[var(--hd-text-secondary)]">
+                          Requested {formatISTDateTime(req.created_at)}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(
+                              {
+                                action: 'approve_retailer_request',
+                                request_id: req.id,
+                              },
+                              `Approved Room ${req.room_number}! Applicant can now set their PIN on first access.`
+                            )
+                          }
+                          className="rounded-xl bg-[#0C831F] px-3 py-1.5 text-xs font-extrabold text-white transition hover:opacity-90 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(
+                              {
+                                action: 'decline_retailer_request',
+                                request_id: req.id,
+                              },
+                              `Declined and removed request for Room ${req.room_number}.`
+                            )
+                          }
+                          className="rounded-xl border border-red-500/60 bg-[var(--hd-danger-soft)] px-3 py-1.5 text-xs font-extrabold text-red-700 transition hover:opacity-90 disabled:opacity-50 dark:text-red-300"
+                        >
+                          Decline
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </aside>
             )}
 
             {/* KPI Cards */}
@@ -1475,7 +1560,7 @@ export function AdminApp({
                             Late-Night Navy &amp; Neon Cyan
                           </option>
                           <option value="pop">
-                            HostelDrop Brand Yellow &amp; Green
+                            KNOCK-KNOCK Brand Yellow &amp; Green
                           </option>
                           <option value="minimal">Clean Studio Minimal</option>
                         </select>

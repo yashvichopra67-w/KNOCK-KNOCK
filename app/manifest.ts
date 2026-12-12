@@ -2,8 +2,8 @@ import type { MetadataRoute } from 'next';
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: 'HostelDrop — Late-Night Hostel Quick Commerce',
-    short_name: 'HostelDrop',
+    name: 'KNOCK-KNOCK — Late-Night Hostel Quick Commerce',
+    short_name: 'KNOCK-KNOCK',
     description:
       'Room-to-room hostel quick-commerce for noodles, snacks, drinks, and stationery.',
     start_url: '/',

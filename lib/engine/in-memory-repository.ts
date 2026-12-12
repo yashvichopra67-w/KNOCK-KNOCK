@@ -20,7 +20,9 @@ import type {
   Product,
   Retailer,
   RetailerCredential,
+  RetailerRequestStatus,
   RetailerStock,
+  RetailerVerificationRequest,
   RewardClaim,
   SellerRefusalLog,
   SmsSenderNumber,
@@ -75,6 +77,10 @@ export class InMemoryRepository implements EngineRepository {
     updated_at: new Date().toISOString(),
   };
   private spinRewardClaims = new Map<string, SpinRewardClaim>();
+  private retailerVerificationRequests = new Map<
+    string,
+    RetailerVerificationRequest
+  >();
 
   private txQueue: Promise<void> = Promise.resolve();
 
@@ -698,5 +704,60 @@ export class InMemoryRepository implements EngineRepository {
 
   async updateSpinRewardClaim(claim: SpinRewardClaim): Promise<void> {
     this.spinRewardClaims.set(claim.id, clone(claim));
+  }
+
+  async listRetailerVerificationRequests(
+    status?: RetailerRequestStatus
+  ): Promise<RetailerVerificationRequest[]> {
+    return Array.from(this.retailerVerificationRequests.values())
+      .filter((r) => (status !== undefined ? r.status === status : true))
+      .sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      )
+      .map(clone);
+  }
+
+  async getRetailerVerificationRequestById(
+    id: string
+  ): Promise<RetailerVerificationRequest | null> {
+    const found = this.retailerVerificationRequests.get(id);
+    return found ? clone(found) : null;
+  }
+
+  async getRetailerVerificationRequestByRoom(
+    roomNumber: string
+  ): Promise<RetailerVerificationRequest | null> {
+    const target = roomNumber.trim().toLowerCase();
+    for (const req of this.retailerVerificationRequests.values()) {
+      if (req.room_number.trim().toLowerCase() === target) {
+        return clone(req);
+      }
+    }
+    return null;
+  }
+
+  async getRetailerVerificationRequestByPhone(
+    phoneNumber: string
+  ): Promise<RetailerVerificationRequest | null> {
+    const target = phoneNumber.trim();
+    for (const req of this.retailerVerificationRequests.values()) {
+      if (req.phone_number.trim() === target) {
+        return clone(req);
+      }
+    }
+    return null;
+  }
+
+  async upsertRetailerVerificationRequest(
+    request: RetailerVerificationRequest
+  ): Promise<RetailerVerificationRequest> {
+    const saved = clone(request);
+    this.retailerVerificationRequests.set(saved.id, saved);
+    return clone(saved);
+  }
+
+  async deleteRetailerVerificationRequest(id: string): Promise<void> {
+    this.retailerVerificationRequests.delete(id);
   }
 }

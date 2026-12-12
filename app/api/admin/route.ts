@@ -154,6 +154,18 @@ export async function POST(req: NextRequest) {
         );
         return NextResponse.json({ consumer });
       }
+      case 'approve_retailer_request': {
+        const result = await engine.approveRetailerVerificationRequest(
+          String(body.request_id ?? '')
+        );
+        return NextResponse.json(result);
+      }
+      case 'decline_retailer_request': {
+        const result = await engine.declineRetailerVerificationRequest(
+          String(body.request_id ?? '')
+        );
+        return NextResponse.json(result);
+      }
       case 'update_spin_settings': {
         const spin_settings = await engine.updateSpinRewardSettings({
           reward_title: String(body.reward_title ?? ''),

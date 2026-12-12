@@ -18,35 +18,27 @@ export async function POST(req: NextRequest) {
     const authBuyer = await getAuthenticatedBuyerFromRequest(req);
     const deviceId = authBuyer?.device_id || String(body.device_id ?? '');
 
-    const engine = getEngine();
-    let verifiedDeliveryRoom: string | null = null;
-    if (body.delivery_type === 'delivery') {
-      if (authBuyer) {
-        verifiedDeliveryRoom = authBuyer.room_number?.trim() || null;
-        if (!verifiedDeliveryRoom) {
-          const buyerData = await engine.getBuyerDashboardData(
-            authBuyer.device_id
-          );
-          verifiedDeliveryRoom =
-            buyerData.consumer?.room_number?.trim() || null;
-        }
-      } else {
-        const retailerToken = extractRetailerTokenFromRequest(req);
-        const authRetailer = await verifyRetailerToken(retailerToken);
-        verifiedDeliveryRoom = authRetailer?.room_number?.trim() || null;
-      }
+    const retailerToken = extractRetailerTokenFromRequest(req);
+    const authRetailer = await verifyRetailerToken(retailerToken);
+    const loggedInRetailerRoom = authRetailer?.room_number?.trim() || null;
 
-      if (!verifiedDeliveryRoom) {
-        return NextResponse.json(
-          {
-            error:
-              'Room-to-Room Service requires logging in with your room number first.',
-            code: 'UNAUTHORIZED',
-          },
-          { status: 401 }
-        );
-      }
+    const engine = getEngine();
+    const effectiveConsumerRoom: string | null =
+      typeof body.consumer_room === 'string' && body.consumer_room.trim()
+        ? body.consumer_room.trim()
+        : loggedInRetailerRoom;
+
+    if (body.delivery_type === 'delivery' && !effectiveConsumerRoom) {
+      return NextResponse.json(
+        {
+          error: 'Room number is required for Room-to-Room Service.',
+          code: 'INVALID_INPUT',
+        },
+        { status: 400 }
+      );
     }
+
+    const excludedRooms = loggedInRetailerRoom ? [loggedInRetailerRoom] : [];
 
     const existingActive = await engine.getMyActiveOrder(deviceId);
     if (existingActive) {
@@ -77,10 +69,8 @@ export async function POST(req: NextRequest) {
         device_id: deviceId,
         items: body.items,
         delivery_type: body.delivery_type,
-        consumer_room:
-          body.delivery_type === 'delivery'
-            ? verifiedDeliveryRoom
-            : (body.consumer_room ?? null),
+        consumer_room: effectiveConsumerRoom,
+        excluded_rooms: excludedRooms,
         target_retailer_room: explicitTarget ?? candidateRoom,
       });
     } catch (err) {
@@ -96,10 +86,8 @@ export async function POST(req: NextRequest) {
           device_id: deviceId,
           items: body.items,
           delivery_type: body.delivery_type,
-          consumer_room:
-            body.delivery_type === 'delivery'
-              ? verifiedDeliveryRoom
-              : (body.consumer_room ?? null),
+          consumer_room: effectiveConsumerRoom,
+          excluded_rooms: excludedRooms,
           target_retailer_room: null,
         });
       } else {

@@ -25,6 +25,7 @@ import { GET as adminGet, POST as adminPost } from '@/app/api/admin/route';
 import { POST as otpRequestPost } from '@/app/api/auth/otp/request/route';
 import { POST as buyerVerifyOtpPost } from '@/app/api/buyer/auth/verify-otp/route';
 import { GET as buyerGet } from '@/app/api/buyer/route';
+import { GET as catalogGet } from '@/app/api/catalog/route';
 import { POST as catalogSameSellerPost } from '@/app/api/catalog/same-seller/route';
 import { POST as ordersPost } from '@/app/api/orders/route';
 import { POST as orderReceivedPost } from '@/app/api/orders/[id]/received/route';
@@ -32,7 +33,12 @@ import { POST as retailerVerifyOtpPost } from '@/app/api/retailer/auth/verify-ot
 import { POST as retailerLoginPost } from '@/app/api/retailer/login/route';
 import { POST as retailerLogoutPost } from '@/app/api/retailer/logout/route';
 import { POST as retailerRegisterPost } from '@/app/api/retailer/register/route';
+import {
+  GET as retailerRequestGet,
+  POST as retailerRequestPost,
+} from '@/app/api/retailer/request/route';
 import { POST as retailerRoomEntryPost } from '@/app/api/retailer/room-entry/route';
+import { POST as retailerSetupPinPost } from '@/app/api/retailer/setup-pin/route';
 import { GET as sellerDashboardGet } from '@/app/api/seller/route';
 import { POST as sellerHeartbeatPost } from '@/app/api/seller/heartbeat/route';
 import { POST as sellerAcceptOrderPost } from '@/app/api/seller/orders/[id]/accept/route';
@@ -752,67 +758,30 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(postHandoverJson.consumer.current_streak).toBe(1);
   });
 
-  it('requires logged-in room_number session for Room-to-Room Service and blocks unauthenticated/room-less delivery', async () => {
-    // 1. Unauthenticated delivery order is rejected with 401
-    const unauthDeliveryRes = await ordersPost(
+  it('allows zero-login Room-to-Room Service when consumer_room is provided and requires consumer_room for delivery', async () => {
+    // 1. Missing consumer_room on delivery returns 400 INVALID_INPUT
+    const missingRoomRes = await ordersPost(
       makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
         device_id: 'unauth-dev-1',
         delivery_type: 'delivery',
-        consumer_room: '611',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
       })
     );
-    expect(unauthDeliveryRes.status).toBe(401);
+    expect(missingRoomRes.status).toBe(400);
 
-    // 2. Authenticated buyer WITHOUT a room_number is also rejected for delivery
-    const roomlessDevice = await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
-      phone_number: '9111222333',
-    });
-    const roomlessToken = await signBuyerToken(
-      roomlessDevice.device_id,
-      '+919111222333'
-    );
-    const roomlessDeliveryRes = await ordersPost(
-      makeJsonRequest(
-        'http://localhost:3000/api/orders',
-        'POST',
-        {
-          delivery_type: 'delivery',
-          consumer_room: '611',
-          items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
-        },
-        { cookie: `${BUYER_COOKIE_NAME}=${roomlessToken}` }
-      )
-    );
-    expect(roomlessDeliveryRes.status).toBe(401);
-
-    // 3. Authenticated buyer WITH logged-in room_number succeeds on delivery and ignores spoofed consumer_room
-    const roomBuyer = await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
-      phone_number: '9111222444',
-      room_number: '615',
-    });
-    const roomToken = await signBuyerToken(
-      roomBuyer.device_id,
-      '+919111222444',
-      undefined,
-      '615'
-    );
+    // 2. Unauthenticated consumer with consumer_room succeeds with zero login required
     const validDeliveryRes = await ordersPost(
-      makeJsonRequest(
-        'http://localhost:3000/api/orders',
-        'POST',
-        {
-          delivery_type: 'delivery',
-          consumer_room: '999', // attempted spoof should be overridden by verified session room 615
-          items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
-        },
-        { cookie: `${BUYER_COOKIE_NAME}=${roomToken}` }
-      )
+      makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
+        device_id: 'unauth-dev-1',
+        delivery_type: 'delivery',
+        consumer_room: '615A',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
     );
     expect(validDeliveryRes.status).toBe(201);
     const validDeliveryJson = await validDeliveryRes.json();
     expect(validDeliveryJson.order_view.order.delivery_type).toBe('delivery');
-    expect(validDeliveryJson.order_view.order.consumer_room).toBe('615');
+    expect(validDeliveryJson.order_view.order.consumer_room).toBe('615A');
     expect(validDeliveryJson.order_view.order.delivery_fee_inr).toBe(5);
   });
 
@@ -969,5 +938,175 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(migration0006Sql).toContain('CREATE OR REPLACE FUNCTION public.admin_reassign_room');
     expect(migration0006Sql).toContain('CREATE OR REPLACE FUNCTION public.admin_release_consumer_room');
     expect(migration0006Sql).toContain('SECURITY DEFINER');
+  });
+
+  it('supports minimal retailer application request, Admin pop-up queue Accept/Decline, first-access PIN setup, and self-excluded mode switching', async () => {
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+
+    // 1. Rejects invalid room_number formats
+    for (const badRoom of ['611', '611D', '12A', '6111A', 'ABC']) {
+      const badRes = await retailerRequestPost(
+        makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+          room_number: badRoom,
+          phone_number: '9876500001',
+        })
+      );
+      expect(badRes.status).toBe(400);
+    }
+
+    // 2. Accepts valid room_number (auto-uppercasing '611a' -> '611A')
+    const reqRes = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: '611a',
+        phone_number: '9876500001',
+      })
+    );
+    expect(reqRes.status).toBe(201);
+    const reqJson = await reqRes.json();
+    expect(reqJson.request.room_number).toBe('611A');
+    expect(reqJson.request.phone_number).toBe('+919876500001');
+    expect(reqJson.request.status).toBe('pending');
+
+    // 3. Blocks duplicate room_number with exact warning "This ID already exists."
+    const dupRoomRes = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: '611A',
+        phone_number: '9876500002',
+      })
+    );
+    expect(dupRoomRes.status).toBe(400);
+    expect((await dupRoomRes.json()).error).toBe('This ID already exists.');
+
+    // 4. Blocks duplicate mobile number (1 retailer per mobile number)
+    const dupPhoneRes = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: '612B',
+        phone_number: '9876500001',
+      })
+    );
+    expect(dupPhoneRes.status).toBe(400);
+
+    // 5. Admin sees request in live queue and can Decline & remove it
+    const adminList1 = await adminGet(
+      new NextRequest('http://localhost:3000/api/admin', {
+        headers: { cookie: adminCookie },
+      })
+    );
+    const adminJson1 = await adminList1.json();
+    expect(adminJson1.retailer_requests).toHaveLength(1);
+    expect(adminJson1.retailer_requests[0].room_number).toBe('611A');
+
+    const declineRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'decline_retailer_request',
+          request_id: reqJson.request.id,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(declineRes.status).toBe(200);
+
+    // Room 611A is freed after Decline and can re-apply
+    const reReqRes = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: '611a',
+        phone_number: '9876500001',
+      })
+    );
+    expect(reReqRes.status).toBe(201);
+    const reReqJson = await reReqRes.json();
+
+    // 6. Admin clicks Accept -> approves retailer ID with pin_setup_required=true
+    const approveRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'approve_retailer_request',
+          request_id: reReqJson.request.id,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(approveRes.status).toBe(200);
+
+    const statusRes = await retailerRequestGet(
+      new NextRequest(
+        'http://localhost:3000/api/retailer/request?room_number=611A'
+      )
+    );
+    expect((await statusRes.json())).toEqual({
+      status: 'approved',
+      room_number: '611A',
+      pin_setup_required: true,
+    });
+
+    // Login before setting PIN returns PIN_SETUP_REQUIRED
+    const prePinLoginRes = await retailerLoginPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/login', 'POST', {
+        room_number: '611A',
+        pin: '1234',
+      })
+    );
+    expect(prePinLoginRes.status).toBe(403);
+    expect((await prePinLoginRes.json()).code).toBe('PIN_SETUP_REQUIRED');
+
+    // 7. First-access PIN setup sets bcrypt PIN and issues HTTP-only session cookie
+    const setupPinRes = await retailerSetupPinPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/setup-pin', 'POST', {
+        room_number: '611A',
+        pin: '6110',
+      })
+    );
+    expect(setupPinRes.status).toBe(200);
+    const setupCookie = setupPinRes.cookies.get(RETAILER_COOKIE_NAME)?.value;
+    expect(setupCookie).toBeTruthy();
+
+    // Returning retailer signs in with Room Number + PIN only
+    const loginRes = await retailerLoginPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/login', 'POST', {
+        room_number: '611a',
+        pin: '6110',
+      })
+    );
+    expect(loginRes.status).toBe(200);
+
+    // 8. Logged-in retailer browsing Consumer storefront excludes their own room_number
+    await globalThis.__hosteldropEngine!.updateRetailerSettings('611A', {
+      is_open: true,
+      upi_id: 'room611a@upi',
+    });
+    await globalThis.__hosteldropEngine!.updateRetailerStock(
+      '611A',
+      'maggi-2-min-masala',
+      5
+    );
+
+    // Even on Self-Pickup, logged-in retailer 611A is excluded from matching with 611A
+    const selfOrderRes = await ordersPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/orders',
+        'POST',
+        {
+          device_id: 'retailer-mode-switch-dev',
+          delivery_type: 'pickup',
+          items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+        },
+        { cookie: `${RETAILER_COOKIE_NAME}=${setupCookie}` }
+      )
+    );
+    expect(selfOrderRes.status).toBe(201);
+    const selfOrderJson = await selfOrderRes.json();
+    expect(selfOrderJson.order_view.order.retailer_room).not.toBe('611A');
+
+    const catRes = await catalogGet(
+      new NextRequest('http://localhost:3000/api/catalog', {
+        headers: { cookie: `${RETAILER_COOKIE_NAME}=${setupCookie}` },
+      })
+    );
+    expect(catRes.status).toBe(200);
   });
 });

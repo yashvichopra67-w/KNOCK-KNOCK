@@ -32,6 +32,18 @@ export interface Retailer {
   last_seen: Timestamp;
   last_assigned_at: Timestamp | null;
   completed_orders_count: number;
+  pin_setup_required?: boolean;
+}
+
+export type RetailerRequestStatus = 'pending' | 'approved' | 'declined';
+
+export interface RetailerVerificationRequest {
+  id: string;
+  room_number: string;
+  phone_number: string;
+  status: RetailerRequestStatus;
+  created_at: Timestamp;
+  reviewed_at: Timestamp | null;
 }
 
 export interface RetailerCredential {
