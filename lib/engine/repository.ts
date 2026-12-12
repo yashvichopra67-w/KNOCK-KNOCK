@@ -8,7 +8,9 @@ import type {
   Product,
   Retailer,
   RetailerCredential,
+  RetailerRequestStatus,
   RetailerStock,
+  RetailerVerificationRequest,
   RewardClaim,
   RewardClaimStatus,
   SellerRefusalLog,
@@ -47,6 +49,24 @@ export interface EngineStore {
   // Retailer credentials (server-only, never exposed to client queries)
   getRetailerCredential(roomNumber: string): Promise<RetailerCredential | null>;
   setRetailerCredential(credential: RetailerCredential): Promise<void>;
+
+  // Retailer verification requests (Admin pop-up approval queue)
+  listRetailerVerificationRequests(
+    status?: RetailerRequestStatus
+  ): Promise<RetailerVerificationRequest[]>;
+  getRetailerVerificationRequestById(
+    id: string
+  ): Promise<RetailerVerificationRequest | null>;
+  getRetailerVerificationRequestByRoom(
+    roomNumber: string
+  ): Promise<RetailerVerificationRequest | null>;
+  getRetailerVerificationRequestByPhone(
+    phoneNumber: string
+  ): Promise<RetailerVerificationRequest | null>;
+  upsertRetailerVerificationRequest(
+    request: RetailerVerificationRequest
+  ): Promise<RetailerVerificationRequest>;
+  deleteRetailerVerificationRequest(id: string): Promise<void>;
 
   // Retailer stock & per-retailer listing overrides
   listAllStock(): Promise<RetailerStock[]>;

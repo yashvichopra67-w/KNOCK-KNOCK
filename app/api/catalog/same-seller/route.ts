@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
-import { getAuthenticatedBuyerFromRequest } from '@/lib/server/retailer-auth';
+import {
+  extractRetailerTokenFromRequest,
+  getAuthenticatedBuyerFromRequest,
+  verifyRetailerToken,
+} from '@/lib/server/retailer-auth';
 import { matchSameSellerBundle } from '@/lib/server/blind-seller';
 import type { BagLineInput, DeliveryType } from '@/lib/engine/types';
 
@@ -16,7 +20,12 @@ export async function POST(req: NextRequest) {
     const candidateToken =
       typeof body.candidate_token === 'string' ? body.candidate_token : null;
 
-    const authBuyer = await getAuthenticatedBuyerFromRequest(req);
+    const [authBuyer, authRetailer] = await Promise.all([
+      getAuthenticatedBuyerFromRequest(req),
+      verifyRetailerToken(extractRetailerTokenFromRequest(req)),
+    ]);
+    const effectiveConsumerRoom =
+      authRetailer?.room_number?.trim() || consumerRoom;
     const deviceId =
       authBuyer?.device_id ||
       (typeof body.device_id === 'string' ? body.device_id.trim() : '');
@@ -33,7 +42,7 @@ export async function POST(req: NextRequest) {
       listings: summary.listings,
       items,
       deliveryType,
-      consumerRoom,
+      consumerRoom: effectiveConsumerRoom,
       candidateToken,
       recentSellerRooms: buyerDash?.consumer?.recent_seller_rooms ?? [],
     });

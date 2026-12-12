@@ -1,61 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
-<<<<<<< HEAD
 import { dispatchOtpSms } from '@/lib/server/sms-provider';
-=======
-
-async function sendSmsIfConfigured(
-  phoneNumber: string,
-  otp: string
-): Promise<boolean> {
-  const sid = process.env.TWILIO_ACCOUNT_SID?.trim();
-  const token = process.env.TWILIO_AUTH_TOKEN?.trim();
-  const from = process.env.TWILIO_FROM_NUMBER?.trim();
-  if (sid && token && from) {
-    const body = new URLSearchParams({
-      To: phoneNumber,
-      From: from,
-      Body: `Your KNOCK-KNOCK verification OTP is ${otp}. Valid for 10 minutes.`,
-    });
-    const authHeader = Buffer.from(`${sid}:${token}`).toString('base64');
-    const res = await fetch(
-      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${authHeader}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: body.toString(),
-      }
-    );
-    if (!res.ok) {
-      throw new Error(`SMS provider returned ${res.status}`);
-    }
-    return true;
-  }
-
-  const webhookUrl = process.env.SMS_WEBHOOK_URL?.trim();
-  if (webhookUrl) {
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        phone_number: phoneNumber,
-        message: `Your KNOCK-KNOCK verification OTP is ${otp}. Valid for 10 minutes.`,
-        otp,
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`SMS webhook returned ${res.status}`);
-    }
-    return true;
-  }
-
-  return false;
-}
->>>>>>> c7fe0fb (update otp route, layout, manifest, app components)
 
 export async function POST(req: NextRequest) {
   try {

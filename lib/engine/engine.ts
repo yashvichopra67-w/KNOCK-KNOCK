@@ -17,6 +17,7 @@ import {
   RETAILER_HEARTBEAT_TTL_MS,
   RETAILER_OUT_OF_STOCK_PENALTY_INR,
   REWARD_SELLER_CREDIT_INR,
+  ROOM_ID_ALREADY_EXISTS_MESSAGE,
   ROOM_NOT_AVAILABLE_MESSAGE,
   SELLER_REFUSAL_FLAG_THRESHOLD,
   SELLER_REFUSAL_FLAG_WINDOW_MS,
@@ -30,6 +31,7 @@ import {
   generateOtpCode,
   hashPin,
   normalizePhoneNumber,
+  normalizeRetailerApplicationRoom,
   normalizeRoomNumber,
   pickRandomSecretLetter,
   verifyPin,
@@ -53,6 +55,7 @@ import type {
   PublicRetailerView,
   Retailer,
   RetailerStock,
+  RetailerVerificationRequest,
   RewardClaim,
   RewardGiftType,
   RoutingBlockingItem,
@@ -2129,19 +2132,20 @@ export class HostelDropEngine {
     const nowIso = toIso(nowMs);
     return this.repository.runInTransaction(async (store) => {
       const trimmed = roomNumber.trim();
-      let retailer = await store.getRetailerByRoom(trimmed);
-      if (!retailer && /^\+?\d{10,15}$/.test(trimmed.replace(/[\s\-()]/g, ''))) {
-        try {
-          const normalized = normalizePhoneNumber(trimmed);
-          retailer = await store.getRetailerByPhone(normalized);
-        } catch {
-          // Ignore phone normalization error on login lookup
-        }
-      }
+      const upperTrimmed = trimmed.toUpperCase();
+      const retailer =
+        (await store.getRetailerByRoom(upperTrimmed)) ??
+        (upperTrimmed !== trimmed ? await store.getRetailerByRoom(trimmed) : null);
       if (!retailer) {
         throw new EngineError(
           'INVALID_CREDENTIALS',
           'Invalid room number or PIN.'
+        );
+      }
+      if (retailer.pin_setup_required) {
+        throw new EngineError(
+          'PIN_SETUP_REQUIRED',
+          'Your retailer ID is approved! Please set your 4-digit PIN on first access.'
         );
       }
       const cred = await store.getRetailerCredential(retailer.room_number);
@@ -2154,6 +2158,234 @@ export class HostelDropEngine {
 
       const updated = await store.upsertRetailer({
         ...retailer,
+        last_seen: nowIso,
+      });
+      return toPublicRetailerView(updated, nowMs);
+    });
+  }
+
+  async submitRetailerVerificationRequest(input: {
+    room_number: string;
+    phone_number: string;
+  }): Promise<RetailerVerificationRequest> {
+    const roomNumber = normalizeRetailerApplicationRoom(input.room_number);
+    const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const nowIso = toIso(this.nowMs());
+
+    return this.repository.runInTransaction(async (store) => {
+      const existingRetailer = await store.getRetailerByRoom(roomNumber);
+      const existingRequest =
+        await store.getRetailerVerificationRequestByRoom(roomNumber);
+
+      if (
+        existingRetailer ||
+        (existingRequest && existingRequest.status !== 'declined')
+      ) {
+        throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
+      }
+
+      const existingPhoneRetailer = await store.getRetailerByPhone(phoneNumber);
+      if (existingPhoneRetailer) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `A retailer account already exists for mobile number ${phoneNumber} (Room ${existingPhoneRetailer.room_number}).`
+        );
+      }
+
+      const existingPhoneRequest =
+        await store.getRetailerVerificationRequestByPhone(phoneNumber);
+      if (existingPhoneRequest && existingPhoneRequest.status === 'pending') {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `A pending verification request already exists for mobile number ${phoneNumber} (Room ${existingPhoneRequest.room_number}).`
+        );
+      }
+
+      const request: RetailerVerificationRequest = {
+        id: generateId('rreq'),
+        room_number: roomNumber,
+        phone_number: phoneNumber,
+        status: 'pending',
+        created_at: nowIso,
+        reviewed_at: null,
+      };
+      return store.upsertRetailerVerificationRequest(request);
+    });
+  }
+
+  async getRetailerRequestStatus(rawRoomNumber: string): Promise<{
+    status: 'none' | 'pending' | 'approved' | 'declined';
+    room_number: string;
+    pin_setup_required: boolean;
+  }> {
+    const roomNumber = rawRoomNumber.trim().replace(/\s+/g, '').toUpperCase();
+    if (!roomNumber) {
+      throw new EngineError('INVALID_INPUT', 'room_number is required.');
+    }
+    return this.repository.runInTransaction(async (store) => {
+      const retailer = await store.getRetailerByRoom(roomNumber);
+      if (retailer) {
+        return {
+          status: 'approved',
+          room_number: retailer.room_number,
+          pin_setup_required: Boolean(retailer.pin_setup_required),
+        };
+      }
+      const req = await store.getRetailerVerificationRequestByRoom(roomNumber);
+      if (req) {
+        return {
+          status: req.status,
+          room_number: req.room_number,
+          pin_setup_required: req.status === 'approved',
+        };
+      }
+      return {
+        status: 'none',
+        room_number: roomNumber,
+        pin_setup_required: false,
+      };
+    });
+  }
+
+  async approveRetailerVerificationRequest(requestId: string): Promise<{
+    request: RetailerVerificationRequest;
+    retailer: PublicRetailerView;
+  }> {
+    const nowMs = this.nowMs();
+    const nowIso = toIso(nowMs);
+    return this.repository.runInTransaction(async (store) => {
+      const req = await store.getRetailerVerificationRequestById(requestId);
+      if (!req || req.status !== 'pending') {
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          'Pending retailer verification request not found.'
+        );
+      }
+
+      const existingRetailer = await store.getRetailerByRoom(req.room_number);
+      if (existingRetailer) {
+        throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
+      }
+
+      const existingPhoneRetailer = await store.getRetailerByPhone(
+        req.phone_number
+      );
+      if (existingPhoneRetailer) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Mobile number ${req.phone_number} is already registered to Room ${existingPhoneRetailer.room_number}.`
+        );
+      }
+
+      const retailer: Retailer = {
+        room_number: req.room_number,
+        seller_name: `Room ${req.room_number}`,
+        upi_id: '',
+        phone_number: req.phone_number,
+        phone_verified_at: nowIso,
+        is_open: false,
+        offers_delivery: false,
+        unpaid_dues_inr: 0,
+        credit_balance_inr: 0,
+        billing_cycle_started_at: nowIso,
+        is_blocked: false,
+        blocked_reason: null,
+        closed_until: null,
+        last_seen: nowIso,
+        last_assigned_at: null,
+        completed_orders_count: 0,
+        pin_setup_required: true,
+      };
+      const saved = await store.upsertRetailer(retailer);
+
+      const products = await store.listProducts();
+      for (const product of products) {
+        if (product.is_active && !product.is_removed && !product.created_by_room) {
+          await store.setStockItem(req.room_number, product.id, 0);
+        }
+      }
+
+      const approvedReq = await store.upsertRetailerVerificationRequest({
+        ...req,
+        status: 'approved',
+        reviewed_at: nowIso,
+      });
+
+      return {
+        request: approvedReq,
+        retailer: toPublicRetailerView(saved, nowMs),
+      };
+    });
+  }
+
+  async declineRetailerVerificationRequest(requestId: string): Promise<{
+    removed_id: string;
+    room_number: string;
+  }> {
+    return this.repository.runInTransaction(async (store) => {
+      const req = await store.getRetailerVerificationRequestById(requestId);
+      if (!req) {
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          'Retailer verification request not found.'
+        );
+      }
+      await store.deleteRetailerVerificationRequest(requestId);
+      return {
+        removed_id: req.id,
+        room_number: req.room_number,
+      };
+    });
+  }
+
+  async setupFirstAccessPin(input: {
+    room_number: string;
+    pin: string;
+    upi_id?: string;
+  }): Promise<PublicRetailerView> {
+    const roomNumber = input.room_number.trim().replace(/\s+/g, '').toUpperCase();
+    const pin = input.pin.trim();
+    if (!roomNumber) {
+      throw new EngineError('INVALID_INPUT', 'room_number is required.');
+    }
+    if (!/^\d{4}$/.test(pin)) {
+      throw new EngineError('INVALID_INPUT', 'PIN must be exactly 4 digits.');
+    }
+
+    const nowMs = this.nowMs();
+    const nowIso = toIso(nowMs);
+    return this.repository.runInTransaction(async (store) => {
+      const retailer = await store.getRetailerByRoom(roomNumber);
+      if (!retailer) {
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Retailer room ${roomNumber} not found or not yet approved.`
+        );
+      }
+      if (!retailer.pin_setup_required) {
+        throw new EngineError(
+          'FORBIDDEN',
+          'PIN is already configured for this room. Please sign in with your PIN.'
+        );
+      }
+
+      const upiId = input.upi_id?.trim() ?? retailer.upi_id ?? '';
+      if (upiId && !upiId.includes('@')) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'A valid UPI ID (e.g. name@upi) is required.'
+        );
+      }
+
+      await store.setRetailerCredential({
+        room_number: retailer.room_number,
+        pin_hash: hashPin(pin),
+      });
+
+      const updated = await store.upsertRetailer({
+        ...retailer,
+        upi_id: upiId,
+        pin_setup_required: false,
         last_seen: nowIso,
       });
       return toPublicRetailerView(updated, nowMs);
@@ -2500,6 +2732,7 @@ export class HostelDropEngine {
 
   async getAdminDashboardData(): Promise<{
     retailers: AdminRetailerSummary[];
+    retailer_requests: RetailerVerificationRequest[];
     consumers: ConsumerDevice[];
     flagged_orders: SellerOrderView[];
     recent_orders: SellerOrderView[];
@@ -2524,6 +2757,7 @@ export class HostelDropEngine {
         smsSenderNumbers,
         spinSettings,
         spinClaims,
+        retailerRequests,
       ] = await Promise.all([
         store.listRetailers(),
         store.listConsumerDevices(),
@@ -2534,6 +2768,7 @@ export class HostelDropEngine {
         store.listSmsSenderNumbers(),
         store.getSpinRewardSettings(),
         store.listSpinRewardClaims(),
+        store.listRetailerVerificationRequests('pending'),
       ]);
 
       const refusalCount24h = new Map<string, number>();
@@ -2570,6 +2805,7 @@ export class HostelDropEngine {
 
       return {
         retailers: adminRetailers,
+        retailer_requests: retailerRequests,
         consumers: consumers.sort((a, b) =>
           (a.phone_number ?? a.device_id).localeCompare(
             b.phone_number ?? b.device_id

@@ -1,6 +1,10 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
-import { SECRET_LETTERS } from './constants';
+import {
+  RETAILER_ROOM_FORMAT_HINT,
+  RETAILER_ROOM_REGEX,
+  SECRET_LETTERS,
+} from './constants';
 import { EngineError } from './errors';
 import type { SecretLetter } from './types';
 
@@ -27,6 +31,14 @@ export function normalizeRoomNumber(raw: string): string {
   const normalized = raw.trim().replace(/\s+/g, ' ').toUpperCase();
   if (!normalized) {
     throw new EngineError('INVALID_INPUT', 'Room number is required.');
+  }
+  return normalized;
+}
+
+export function normalizeRetailerApplicationRoom(raw: string): string {
+  const normalized = raw.trim().replace(/\s+/g, '').toUpperCase();
+  if (!RETAILER_ROOM_REGEX.test(normalized)) {
+    throw new EngineError('INVALID_INPUT', RETAILER_ROOM_FORMAT_HINT);
   }
   return normalized;
 }
