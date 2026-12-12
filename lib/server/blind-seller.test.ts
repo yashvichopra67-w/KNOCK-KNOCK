@@ -194,6 +194,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
         },
         body: JSON.stringify({
           delivery_type: 'delivery',
+          consumer_room: '615',
           items: [
             { product_id: 'maggi-2-min-masala', quantity: 1 },
             { product_id: 'lotte-chocopie', quantity: 2 },

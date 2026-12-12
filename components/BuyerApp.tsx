@@ -174,12 +174,8 @@ export function BuyerApp() {
         );
         setSavedRoom((prev) => prev || buyerJson.consumer.room_number);
       }
-<<<<<<< HEAD
       const nextActiveOrder: BuyerOrderView | null =
         buyerJson.active_order ?? null;
-      setIsBuyerAuthenticated(Boolean(buyerJson.authenticated));
-=======
->>>>>>> cc2518eb9d3d81c7f4308fc5e720f007f8ad0187
       setConsumer(buyerJson.consumer ?? null);
       setActiveOrder(nextActiveOrder);
       setRecentOrders(buyerJson.recent_orders ?? []);
