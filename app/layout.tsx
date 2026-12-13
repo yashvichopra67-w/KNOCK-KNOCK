@@ -7,6 +7,7 @@ export const metadata: Metadata = {
   description:
     'Mobile-first hostel room-to-room quick-commerce for instant late-night snacks, desserts & others.',
   applicationName: 'KNOCK-KNOCK',
+  manifest: '/manifest.json',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'default',

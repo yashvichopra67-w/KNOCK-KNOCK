@@ -75,9 +75,9 @@ export const DEFAULT_ADMIN_SMS_SENDERS: ReadonlyArray<{
 
 export const ROOM_NOT_AVAILABLE_MESSAGE =
   'Room number not available — this room number is already in use. Please coordinate with Admin (customer service).';
-export const RETAILER_ROOM_REGEX = /^[0-9]{3}[ABC]$/;
+export const RETAILER_ROOM_REGEX = /^[1-9][0-9]{2}[A-D]$/;
 export const RETAILER_ROOM_FORMAT_HINT =
-  'Room number must be 3 digits followed by A, B, or C (e.g., 611A).';
+  'Room number must be a 3-digit number (100–999) followed by A, B, C, or D (e.g., 101A, 204B, 999D).';
 export const ROOM_ID_ALREADY_EXISTS_MESSAGE = 'This ID already exists.';
 
 export const RETAILER_HEARTBEAT_TTL_MS = 3 * 60 * 1000; // 3 minutes

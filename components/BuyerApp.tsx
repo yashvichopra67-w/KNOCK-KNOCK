@@ -20,6 +20,8 @@ import {
   BUYER_RECEIVED_FALLBACK_MS,
   DEFAULT_SPIN_REWARD_DESCRIPTION,
   DEFAULT_SPIN_REWARD_TITLE,
+  RETAILER_ROOM_FORMAT_HINT,
+  RETAILER_ROOM_REGEX,
   STREAK_REWARD_THRESHOLD,
   STRIKE_WINDOW_MS,
 } from '@/lib/engine/constants';
@@ -294,8 +296,9 @@ export function BuyerApp() {
   }, [bagEntriesKey, bundleContextKey, deliveryType, savedRoom, deviceId]);
 
   const handleRoomChange = (value: string) => {
-    setSavedRoom(value);
-    window.localStorage.setItem(ROOM_STORAGE_KEY, value);
+    const normalized = value.replace(/\s+/g, '').toUpperCase().slice(0, 4);
+    setSavedRoom(normalized);
+    window.localStorage.setItem(ROOM_STORAGE_KEY, normalized);
   };
 
   const selectFulfillment = (next: DeliveryType) => {
@@ -436,6 +439,19 @@ export function BuyerApp() {
       setBanner({
         type: 'info',
         text: 'Please enter your Room Number for Room-to-Room Service.',
+      });
+      setTimeout(() => roomInputRef.current?.focus(), 60);
+      return;
+    }
+    if (
+      !retailerSessionRoom &&
+      effectiveDeliveryRoom &&
+      !RETAILER_ROOM_REGEX.test(effectiveDeliveryRoom.toUpperCase())
+    ) {
+      setRoomPromptOpen(true);
+      setBanner({
+        type: 'error',
+        text: RETAILER_ROOM_FORMAT_HINT,
       });
       setTimeout(() => roomInputRef.current?.focus(), 60);
       return;
@@ -909,12 +925,31 @@ export function BuyerApp() {
                 id="buyer-room-input"
                 type="text"
                 inputMode="text"
-                placeholder="e.g. 611A"
+                maxLength={4}
+                placeholder="e.g. 101A"
                 value={retailerSessionRoom ?? savedRoom}
                 readOnly={Boolean(retailerSessionRoom)}
                 onChange={(e) => handleRoomChange(e.target.value)}
-                className="w-28 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-1.5 text-sm font-bold text-[var(--hd-text)] outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                aria-invalid={
+                  !retailerSessionRoom &&
+                  savedRoom.length > 0 &&
+                  !RETAILER_ROOM_REGEX.test(savedRoom)
+                }
+                className={`w-28 rounded-lg border bg-[var(--hd-surface)] px-2.5 py-1.5 text-sm font-bold uppercase text-[var(--hd-text)] outline-none ${
+                  !retailerSessionRoom &&
+                  savedRoom.length > 0 &&
+                  !RETAILER_ROOM_REGEX.test(savedRoom)
+                    ? 'border-red-500 focus:border-red-500'
+                    : 'border-[var(--hd-border)] focus:border-[#0C831F] dark:focus:border-[#06B6D4]'
+                }`}
               />
+              {!retailerSessionRoom &&
+                savedRoom.length > 0 &&
+                !RETAILER_ROOM_REGEX.test(savedRoom) && (
+                  <p className="w-full text-[11px] font-semibold text-red-600 dark:text-red-400">
+                    {RETAILER_ROOM_FORMAT_HINT}
+                  </p>
+                )}
             </div>
           ) : (
             (roomPromptOpen || savedRoom) && (
@@ -932,11 +967,25 @@ export function BuyerApp() {
                   id="buyer-room-input"
                   type="text"
                   inputMode="text"
-                  placeholder="e.g. 505"
+                  maxLength={4}
+                  placeholder="e.g. 101A"
                   value={savedRoom}
                   onChange={(e) => handleRoomChange(e.target.value)}
-                  className="w-28 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-1.5 text-sm font-bold text-[var(--hd-text)] outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                  aria-invalid={
+                    savedRoom.length > 0 && !RETAILER_ROOM_REGEX.test(savedRoom)
+                  }
+                  className={`w-28 rounded-lg border bg-[var(--hd-surface)] px-2.5 py-1.5 text-sm font-bold uppercase text-[var(--hd-text)] outline-none ${
+                    savedRoom.length > 0 && !RETAILER_ROOM_REGEX.test(savedRoom)
+                      ? 'border-red-500 focus:border-red-500'
+                      : 'border-[var(--hd-border)] focus:border-[#0C831F] dark:focus:border-[#06B6D4]'
+                  }`}
                 />
+                {savedRoom.length > 0 &&
+                  !RETAILER_ROOM_REGEX.test(savedRoom) && (
+                    <p className="w-full text-[11px] font-semibold text-red-600 dark:text-red-400">
+                      {RETAILER_ROOM_FORMAT_HINT}
+                    </p>
+                  )}
               </div>
             )
           )}

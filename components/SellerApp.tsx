@@ -36,6 +36,35 @@ interface SavedSellerEntry {
   seller_name: string;
 }
 
+interface CompletedSaleEntry {
+  id: string;
+  retailer_room: string;
+  consumer_room: string | null;
+  delivery_type: 'pickup' | 'delivery';
+  total_payable_inr: number;
+  status: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
+const istDayKeyFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 interface SellerDashboardPayload {
   retailer: PublicRetailerView;
   products: SellerProductView[];
@@ -146,6 +175,13 @@ export function SellerApp() {
   const [dashboard, setDashboard] = useState<SellerDashboardPayload | null>(
     null
   );
+  const [completedSales, setCompletedSales] = useState<CompletedSaleEntry[]>(
+    []
+  );
+  const [salesFilter, setSalesFilter] = useState<'today' | 'all'>('all');
+  const [pushAlertStatus, setPushAlertStatus] = useState<
+    'idle' | 'subscribing' | 'enabled' | 'denied' | 'unsupported'
+  >('idle');
   const [sellerNameDraft, setSellerNameDraft] = useState('');
   const [upiDraft, setUpiDraft] = useState('');
   const [isOpenDraft, setIsOpenDraft] = useState(false);
@@ -342,6 +378,17 @@ export function SellerApp() {
         rememberSellerOnDevice(resolvedRoom, json.retailer.seller_name);
         setLoggedInRoom(resolvedRoom);
         setDashboard(json);
+        void fetch(
+          `/api/seller/sales?room_number=${encodeURIComponent(resolvedRoom)}`,
+          { cache: 'no-store' }
+        )
+          .then((salesRes) => (salesRes.ok ? salesRes.json() : null))
+          .then((salesJson) => {
+            if (salesJson && Array.isArray(salesJson.sales)) {
+              setCompletedSales(salesJson.sales as CompletedSaleEntry[]);
+            }
+          })
+          .catch(() => {});
         if (!settingsDirtyRef.current) {
           setSellerNameDraft(json.retailer.seller_name);
           setUpiDraft(json.retailer.upi_id);
@@ -617,10 +664,14 @@ export function SellerApp() {
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    const normalizedRoom = roomInput.trim().replace(/\s+/g, '').toUpperCase();
+    if (!RETAILER_ROOM_REGEX.test(normalizedRoom)) {
+      setMessage({ type: 'error', text: RETAILER_ROOM_FORMAT_HINT });
+      return;
+    }
     unlockAudio();
     setBusy(true);
     setMessage(null);
-    const normalizedRoom = roomInput.trim().toUpperCase();
     try {
       const res = await fetch('/api/retailer/login', {
         method: 'POST',
@@ -804,6 +855,7 @@ export function SellerApp() {
     setRealtimeToken(null);
     setRealtimeConnected(false);
     setDashboard(null);
+    setCompletedSales([]);
     setRoomInput('');
     setPinInput('');
     setAuthTab('signin');
@@ -822,6 +874,87 @@ export function SellerApp() {
       });
     } else {
       setMessage(null);
+    }
+  };
+
+  const handleEnableOrderAlerts = async () => {
+    if (
+      typeof window === 'undefined' ||
+      !('serviceWorker' in navigator) ||
+      !('PushManager' in window) ||
+      !('Notification' in window)
+    ) {
+      setPushAlertStatus('unsupported');
+      setMessage({
+        type: 'error',
+        text: 'Web Push notifications are not supported in this browser.',
+      });
+      return;
+    }
+
+    const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY?.trim();
+    if (!vapidPublicKey) {
+      setMessage({
+        type: 'error',
+        text: 'NEXT_PUBLIC_VAPID_PUBLIC_KEY is not configured yet.',
+      });
+      return;
+    }
+
+    setPushAlertStatus('subscribing');
+    setMessage(null);
+    try {
+      const registration = await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setPushAlertStatus('denied');
+        setMessage({
+          type: 'error',
+          text: 'Notification permission was denied. Enable notifications in browser settings to receive order alerts.',
+        });
+        return;
+      }
+
+      const existingSub = await registration.pushManager.getSubscription();
+      const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
+      const subscription =
+        existingSub ??
+        (await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: applicationServerKey.buffer as ArrayBuffer,
+        }));
+
+      const res = await fetch('/api/retailer/push-subscription', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription: subscription.toJSON() }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setPushAlertStatus('idle');
+        setMessage({
+          type: 'error',
+          text: json.error ?? 'Failed to save push subscription.',
+        });
+        return;
+      }
+
+      setPushAlertStatus('enabled');
+      setMessage({
+        type: 'success',
+        text: 'Order Alerts enabled! You will receive lock-screen push notifications for new orders.',
+      });
+    } catch (err) {
+      setPushAlertStatus('idle');
+      setMessage({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not enable push notifications.',
+      });
     }
   };
 
@@ -1744,27 +1877,6 @@ export function SellerApp() {
                   </div>
                 )}
 
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  {[
-                    { room: '101', pin: '1111', label: '101 (Aarav)' },
-                    { room: '204', pin: '2222', label: '204 (Kabir)' },
-                    { room: '308', pin: '3333', label: '308 (Meera)' },
-                    { room: '412', pin: '4444', label: '412 (Weekly Frozen)' },
-                  ].map((demo) => (
-                    <button
-                      key={demo.room}
-                      type="button"
-                      onClick={() => {
-                        setRoomInput(demo.room);
-                        setPinInput(demo.pin);
-                      }}
-                      className="rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] px-2 py-1 text-[11px] font-semibold text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)]"
-                    >
-                      Demo {demo.label}
-                    </button>
-                  ))}
-                </div>
-
                 <form onSubmit={handleLogin} className="mt-4 space-y-3">
                   <div>
                     <label
@@ -1777,13 +1889,34 @@ export function SellerApp() {
                       id="retailer-room"
                       type="text"
                       required
-                      placeholder="e.g. 611A"
+                      maxLength={4}
+                      placeholder="e.g. 101A"
                       value={roomInput}
                       onChange={(e) =>
-                        setRoomInput(e.target.value.toUpperCase())
+                        setRoomInput(
+                          e.target.value
+                            .replace(/\s+/g, '')
+                            .toUpperCase()
+                            .slice(0, 4)
+                        )
                       }
-                      className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold uppercase outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      aria-invalid={
+                        roomInput.length > 0 &&
+                        !RETAILER_ROOM_REGEX.test(roomInput)
+                      }
+                      className={`mt-1 w-full rounded-xl border bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold uppercase outline-none ${
+                        roomInput.length > 0 &&
+                        !RETAILER_ROOM_REGEX.test(roomInput)
+                          ? 'border-red-500 focus:border-red-500'
+                          : 'border-[var(--hd-border)] focus:border-[#0C831F] dark:focus:border-[#06B6D4]'
+                      }`}
                     />
+                    {roomInput.length > 0 &&
+                      !RETAILER_ROOM_REGEX.test(roomInput) && (
+                        <p className="mt-1 text-[11px] font-semibold text-red-600 dark:text-red-400">
+                          {RETAILER_ROOM_FORMAT_HINT}
+                        </p>
+                      )}
                   </div>
                   <div>
                     <label
@@ -1868,11 +2001,14 @@ export function SellerApp() {
                       type="text"
                       required
                       maxLength={4}
-                      placeholder="e.g. 611A"
+                      placeholder="e.g. 101A"
                       value={regRoom}
                       onChange={(e) =>
                         setRegRoom(
-                          e.target.value.replace(/\s+/g, '').toUpperCase()
+                          e.target.value
+                            .replace(/\s+/g, '')
+                            .toUpperCase()
+                            .slice(0, 4)
                         )
                       }
                       aria-invalid={!isRegRoomValid}
@@ -1891,7 +2027,7 @@ export function SellerApp() {
                     >
                       {!isRegRoomValid
                         ? RETAILER_ROOM_FORMAT_HINT
-                        : 'Format: 3 digits followed by A, B, or C (e.g., 611A).'}
+                        : RETAILER_ROOM_FORMAT_HINT}
                     </p>
                   </div>
 
@@ -1929,7 +2065,7 @@ export function SellerApp() {
                       id="reg-reason"
                       type="text"
                       maxLength={140}
-                      placeholder="e.g. Late-night snacks, desserts & others in Room 611A"
+                      placeholder="e.g. Late-night snacks, desserts & others in Room 101A"
                       value={regReason}
                       onChange={(e) => setRegReason(e.target.value)}
                       className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
@@ -2226,6 +2362,37 @@ export function SellerApp() {
                   </button>
                 </div>
 
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/60 px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold">
+                      Mobile Push Order Alerts
+                    </p>
+                    <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                      {pushAlertStatus === 'enabled'
+                        ? 'Subscribed for lock-screen new order alerts.'
+                        : pushAlertStatus === 'denied'
+                          ? 'Permission blocked — allow notifications in browser settings.'
+                          : 'Get instant OS notifications even when the tab is in the background.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy || pushAlertStatus === 'subscribing'}
+                    onClick={() => void handleEnableOrderAlerts()}
+                    className={`shrink-0 rounded-xl px-3 py-1.5 text-xs font-extrabold transition active:scale-95 disabled:opacity-50 ${
+                      pushAlertStatus === 'enabled'
+                        ? 'border border-[#0C831F]/40 bg-[#0C831F]/10 text-[#0C831F] dark:border-[#06B6D4]/40 dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]'
+                        : 'bg-[#1C1C1C] text-[#F8CB46] dark:bg-[#F59E0B] dark:text-[#0B1120]'
+                    }`}
+                  >
+                    {pushAlertStatus === 'subscribing'
+                      ? 'Enabling...'
+                      : pushAlertStatus === 'enabled'
+                        ? 'Order Alerts Enabled'
+                        : 'Enable Order Alerts'}
+                  </button>
+                </div>
+
                 {/* Editable Store Profile, Room Details & Payout Settings */}
                 {!retailer.upi_id.trim() && (
                   <div
@@ -2268,7 +2435,7 @@ export function SellerApp() {
                         id="seller-name-input"
                         type="text"
                         required
-                        placeholder="e.g. Aarav (Room 101)"
+                        placeholder="e.g. Night Mart (Room 101A)"
                         value={sellerNameDraft}
                         onChange={(e) => {
                           settingsDirtyRef.current = true;
@@ -2287,7 +2454,7 @@ export function SellerApp() {
                       <input
                         id="seller-upi-input"
                         type="text"
-                        placeholder="e.g. room611a@upi"
+                        placeholder="e.g. room101a@upi"
                         value={upiDraft}
                         onChange={(e) => {
                           settingsDirtyRef.current = true;
@@ -2937,6 +3104,121 @@ export function SellerApp() {
                 </button>
               </form>
             </section>
+
+            {/* Sales & Earnings Summary (Above Order History) */}
+            {dashboard && (() => {
+              const todayKey = istDayKeyFormatter.format(new Date());
+              const filteredSales =
+                salesFilter === 'today'
+                  ? completedSales.filter((sale) => {
+                      const timestamp = sale.completed_at ?? sale.created_at;
+                      if (!timestamp) return false;
+                      const date = new Date(timestamp);
+                      if (Number.isNaN(date.getTime())) return false;
+                      return istDayKeyFormatter.format(date) === todayKey;
+                    })
+                  : completedSales;
+              const totalRevenue = filteredSales.reduce(
+                (sum, sale) => sum + (Number(sale.total_payable_inr) || 0),
+                0
+              );
+              const ordersCompletedCount = filteredSales.length;
+
+              return (
+                <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-black">
+                        Sales &amp; Earnings Summary
+                      </h2>
+                      <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                        Completed orders for Room {dashboard.retailer.room_number}
+                      </p>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Sales timeframe filter"
+                      className="inline-flex rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] p-0.5 text-[11px] font-bold"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSalesFilter('today')}
+                        className={`rounded-lg px-2.5 py-1 transition ${
+                          salesFilter === 'today'
+                            ? 'bg-[var(--hd-surface)] text-[var(--hd-text)] shadow-xs'
+                            : 'text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)]'
+                        }`}
+                      >
+                        Today
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSalesFilter('all')}
+                        className={`rounded-lg px-2.5 py-1 transition ${
+                          salesFilter === 'all'
+                            ? 'bg-[var(--hd-surface)] text-[var(--hd-text)] shadow-xs'
+                            : 'text-[var(--hd-text-secondary)] hover:text-[var(--hd-text)]'
+                        }`}
+                      >
+                        All Time
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 gap-3">
+                    <div className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/70 p-3">
+                      <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--hd-text-secondary)]">
+                        Total Revenue
+                      </p>
+                      <p className="mt-1 text-xl font-black text-[#0C831F] dark:text-[#06B6D4]">
+                        ₹{totalRevenue}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/70 p-3">
+                      <p className="text-[11px] font-bold uppercase tracking-wide text-[var(--hd-text-secondary)]">
+                        Orders Completed
+                      </p>
+                      <p className="mt-1 text-xl font-black">
+                        {ordersCompletedCount}
+                      </p>
+                    </div>
+                  </div>
+
+                  {filteredSales.length > 0 ? (
+                    <ul className="mt-3 space-y-1.5 text-xs">
+                      {filteredSales.map((sale) => (
+                        <li
+                          key={sale.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--hd-surface-muted)] px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-bold">
+                              Order #{sale.id.slice(0, 8)} •{' '}
+                              {sale.consumer_room
+                                ? `Room ${sale.consumer_room}`
+                                : 'Self-Pickup'}
+                            </p>
+                            <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                              {formatISTDateTime(
+                                sale.completed_at ?? sale.created_at
+                              )}
+                            </p>
+                          </div>
+                          <span className="shrink-0 font-black text-[#0C831F] dark:text-[#06B6D4]">
+                            + ₹{sale.total_payable_inr}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-3 rounded-xl bg-[var(--hd-surface-muted)] px-3 py-2.5 text-xs text-[var(--hd-text-secondary)]">
+                      No completed sales{' '}
+                      {salesFilter === 'today' ? 'today yet.' : 'yet.'}
+                    </p>
+                  )}
+                </section>
+              );
+            })()}
 
             {/* Recent Requests & Orders History (shows cancelled/expired/completed updates) */}
             {dashboard && dashboard.recent_orders.length > 0 && (

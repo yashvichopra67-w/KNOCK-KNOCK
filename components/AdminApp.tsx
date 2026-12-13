@@ -23,6 +23,8 @@ import {
   RETAILER_FREEZE_DUES_THRESHOLD_INR,
   RETAILER_HEARTBEAT_TTL_MS,
   RETAILER_OUT_OF_STOCK_PENALTY_INR,
+  RETAILER_ROOM_FORMAT_HINT,
+  RETAILER_ROOM_REGEX,
 } from '@/lib/engine/constants';
 import { formatISTDateTime } from '@/lib/format';
 import { Masthead } from './Masthead';
@@ -2171,22 +2173,36 @@ export function AdminApp({
                             />
                             <input
                               type="text"
-                              placeholder="New room (e.g. 611)"
+                              maxLength={4}
+                              placeholder="New room (e.g. 101A)"
                               aria-label={`New room for ${entry.displayName}`}
                               value={draftVal}
                               onChange={(e) =>
                                 setReassignDrafts((prev) => ({
                                   ...prev,
-                                  [entry.draftKey]: e.target.value,
+                                  [entry.draftKey]: e.target.value
+                                    .replace(/\s+/g, '')
+                                    .toUpperCase()
+                                    .slice(0, 4),
                                 }))
                               }
-                              className="w-32 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-1.5 font-mono text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                              className="w-36 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface)] px-2.5 py-1.5 font-mono text-xs font-bold uppercase outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
                             />
                             <button
                               type="button"
                               disabled={busy || !draftVal.trim()}
                               onClick={async () => {
-                                const targetRoom = draftVal.trim();
+                                const targetRoom = draftVal.trim().toUpperCase();
+                                if (!RETAILER_ROOM_REGEX.test(targetRoom)) {
+                                  setSaveFeedbacks((prev) => ({
+                                    ...prev,
+                                    [`reassign:${entry.draftKey}`]: {
+                                      state: 'error',
+                                      text: RETAILER_ROOM_FORMAT_HINT,
+                                    },
+                                  }));
+                                  return;
+                                }
                                 const ok = await runAction(
                                   {
                                     action: 'admin_reassign_room',

@@ -945,7 +945,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
 
     // 1. Rejects invalid room_number formats
-    for (const badRoom of ['611', '611D', '12A', '6111A', 'ABC']) {
+    for (const badRoom of ['611', '012A', '101E', '12A', '6111A', 'ABC']) {
       const badRes = await retailerRequestPost(
         makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
           room_number: badRoom,
