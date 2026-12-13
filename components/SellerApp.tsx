@@ -11,6 +11,7 @@ import type {
 } from '@/lib/engine/types';
 import type { SellerProductView } from '@/lib/engine/engine';
 import {
+  PENDING_REQUEST_EXPIRY_MS,
   RETAILER_FREEZE_DUES_THRESHOLD_INR,
   RETAILER_OUT_OF_STOCK_PENALTY_INR,
   RETAILER_ROOM_FORMAT_HINT,
@@ -45,11 +46,51 @@ interface SellerDashboardPayload {
   server_time?: string;
 }
 
-function playNotificationChime(ctx: AudioContext | null) {
+interface SaveFeedback {
+  state: 'saving' | 'saved' | 'error';
+  text: string;
+}
+
+function SaveStatusPill({ feedback }: { feedback?: SaveFeedback }) {
+  if (!feedback) return null;
+  if (feedback.state === 'saving') {
+    return (
+      <span
+        role="status"
+        className="inline-flex items-center rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-extrabold text-amber-800 dark:text-amber-300"
+      >
+        {feedback.text}
+      </span>
+    );
+  }
+  if (feedback.state === 'error') {
+    return (
+      <span
+        role="alert"
+        className="inline-flex items-center rounded-full bg-red-500/15 px-2 py-0.5 text-[10px] font-extrabold text-red-700 dark:text-red-300"
+      >
+        {feedback.text}
+      </span>
+    );
+  }
+  return (
+    <span
+      role="status"
+      className="inline-flex items-center rounded-full bg-[#0C831F]/15 px-2 py-0.5 text-[10px] font-extrabold text-[#0C831F] dark:bg-[#06B6D4]/20 dark:text-[#06B6D4]"
+    >
+      {feedback.text}
+    </span>
+  );
+}
+
+function playNotificationChime(
+  ctx: AudioContext | null,
+  activeNodes?: Set<{ osc: OscillatorNode; gain: GainNode }>
+) {
   if (!ctx) return;
   try {
     if (ctx.state === 'suspended') {
-      void ctx.resume();
+      void ctx.resume().catch(() => {});
     }
     const now = ctx.currentTime;
     const notes = [880, 1174.66];
@@ -63,6 +104,19 @@ function playNotificationChime(ctx: AudioContext | null) {
       gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.28);
       osc.connect(gain);
       gain.connect(ctx.destination);
+
+      const nodePair = { osc, gain };
+      activeNodes?.add(nodePair);
+      osc.onended = () => {
+        activeNodes?.delete(nodePair);
+        try {
+          osc.disconnect();
+          gain.disconnect();
+        } catch {
+          // Already disconnected
+        }
+      };
+
       osc.start(now + idx * 0.14);
       osc.stop(now + idx * 0.14 + 0.3);
     });
@@ -92,8 +146,11 @@ export function SellerApp() {
   const [dashboard, setDashboard] = useState<SellerDashboardPayload | null>(
     null
   );
+  const [sellerNameDraft, setSellerNameDraft] = useState('');
   const [upiDraft, setUpiDraft] = useState('');
-  const [stockDrafts, setStockDrafts] = useState<Record<string, number>>({});
+  const [isOpenDraft, setIsOpenDraft] = useState(false);
+  const [offersDeliveryDraft, setOffersDeliveryDraft] = useState(false);
+  const [stockDrafts, setStockDrafts] = useState<Record<string, string>>({});
   const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
 
   // Self-serve product creation
@@ -116,13 +173,50 @@ export function SellerApp() {
     type: 'error' | 'success' | 'info';
     text: string;
   } | null>(null);
+  const [saveFeedbacks, setSaveFeedbacks] = useState<
+    Record<string, SaveFeedback>
+  >({});
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const activeAudioNodesRef = useRef<
+    Set<{ osc: OscillatorNode; gain: GainNode }>
+  >(new Set());
   const chimeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const chimeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chimeActiveRef = useRef(false);
   const lastAlertedOrderIdRef = useRef<string | null>(null);
-  const upiDirtyRef = useRef(false);
+  const sellerActionOrderIdRef = useRef<string | null>(null);
+  const expiredRefreshOrderIdRef = useRef<string | null>(null);
+  const settingsDirtyRef = useRef(false);
   const pinInputRef = useRef<HTMLInputElement | null>(null);
+
+  const setScopedFeedback = useCallback(
+    (key: string | undefined, feedback: SaveFeedback) => {
+      if (!key) return;
+      setSaveFeedbacks((prev) => ({ ...prev, [key]: feedback }));
+    },
+    []
+  );
+
+  const ensureAudioContext = useCallback((): AudioContext | null => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioCtx();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+      return audioCtxRef.current;
+    } catch {
+      return null;
+    }
+  }, []);
 
   const stopAlertChime = useCallback(() => {
     if (chimeIntervalRef.current) {
@@ -133,24 +227,42 @@ export function SellerApp() {
       clearTimeout(chimeTimeoutRef.current);
       chimeTimeoutRef.current = null;
     }
+    for (const pair of activeAudioNodesRef.current) {
+      try {
+        pair.osc.stop();
+      } catch {
+        // Already stopped
+      }
+      try {
+        pair.osc.disconnect();
+        pair.gain.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }
+    activeAudioNodesRef.current.clear();
+    chimeActiveRef.current = false;
     setChimeActive(false);
     setChimeEndsAtMs(0);
   }, []);
 
   const startAlertChime = useCallback(() => {
     stopAlertChime();
+    const ctx = ensureAudioContext();
+    chimeActiveRef.current = true;
     setChimeActive(true);
     setChimeEndsAtMs(Date.now() + SELLER_ALERT_CHIME_DURATION_MS);
-    playNotificationChime(audioCtxRef.current);
+    playNotificationChime(ctx, activeAudioNodesRef.current);
 
     chimeIntervalRef.current = setInterval(() => {
-      playNotificationChime(audioCtxRef.current);
+      const currentCtx = ensureAudioContext();
+      playNotificationChime(currentCtx, activeAudioNodesRef.current);
     }, 1200);
 
     chimeTimeoutRef.current = setTimeout(() => {
       stopAlertChime();
     }, SELLER_ALERT_CHIME_DURATION_MS);
-  }, [stopAlertChime]);
+  }, [ensureAudioContext, stopAlertChime]);
 
   useEffect(() => {
     return () => {
@@ -181,20 +293,13 @@ export function SellerApp() {
   );
 
   const unlockAudio = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return;
-    if (!audioCtxRef.current) {
-      audioCtxRef.current = new AudioCtx();
-    }
-    if (audioCtxRef.current.state === 'suspended') {
-      void audioCtxRef.current.resume();
-    }
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
     setAudioUnlocked(true);
-  }, []);
+    if (chimeActiveRef.current) {
+      playNotificationChime(ctx, activeAudioNodesRef.current);
+    }
+  }, [ensureAudioContext]);
 
   useEffect(() => {
     const handleFirstTap = () => {
@@ -210,51 +315,80 @@ export function SellerApp() {
 
   const loadDashboard = useCallback(
     async (room?: string) => {
-      const url = room
-        ? `/api/seller?room_number=${encodeURIComponent(room)}`
-        : '/api/seller';
-      const res = await fetch(url, { cache: 'no-store' });
-      if (res.status === 401 || res.status === 403 || res.status === 404) {
-        window.localStorage.removeItem(SELLER_ROOM_STORAGE_KEY);
-        setLoggedInRoom(null);
-        setRealtimeToken(null);
-        setRealtimeConnected(false);
-        setDashboard(null);
-        stopAlertChime();
+      try {
+        const url = room
+          ? `/api/seller?room_number=${encodeURIComponent(room)}`
+          : '/api/seller';
+        const res = await fetch(url, { cache: 'no-store' });
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          window.localStorage.removeItem(SELLER_ROOM_STORAGE_KEY);
+          setLoggedInRoom(null);
+          setRealtimeToken(null);
+          setRealtimeConnected(false);
+          setDashboard(null);
+          stopAlertChime();
+          return false;
+        }
+        if (!res.ok) return false;
+        const json: SellerDashboardPayload = await res.json();
+        if (typeof json.server_time === 'string') {
+          const parsed = Date.parse(json.server_time);
+          if (!Number.isNaN(parsed)) {
+            setServerOffsetMs(parsed - Date.now());
+          }
+        }
+        const resolvedRoom = json.retailer.room_number;
+        window.localStorage.setItem(SELLER_ROOM_STORAGE_KEY, resolvedRoom);
+        rememberSellerOnDevice(resolvedRoom, json.retailer.seller_name);
+        setLoggedInRoom(resolvedRoom);
+        setDashboard(json);
+        if (!settingsDirtyRef.current) {
+          setSellerNameDraft(json.retailer.seller_name);
+          setUpiDraft(json.retailer.upi_id);
+          setIsOpenDraft(json.retailer.is_open);
+          setOffersDeliveryDraft(json.retailer.offers_delivery);
+        }
+
+        const pendingOrder =
+          json.active_order?.order.status === 'pending_acceptance'
+            ? json.active_order.order
+            : null;
+
+        if (pendingOrder) {
+          if (pendingOrder.id !== lastAlertedOrderIdRef.current) {
+            lastAlertedOrderIdRef.current = pendingOrder.id;
+            expiredRefreshOrderIdRef.current = null;
+            startAlertChime();
+          }
+        } else {
+          const prevPendingId = lastAlertedOrderIdRef.current;
+          if (prevPendingId !== null) {
+            lastAlertedOrderIdRef.current = null;
+            stopAlertChime();
+
+            if (sellerActionOrderIdRef.current !== prevPendingId) {
+              const prevOrder = json.recent_orders.find(
+                (o) => o.order.id === prevPendingId
+              );
+              if (prevOrder?.order.status === 'cancelled_buyer') {
+                setMessage({
+                  type: 'info',
+                  text: 'Consumer cancelled the order request — stock restored and request removed.',
+                });
+              } else if (prevOrder?.order.status === 'expired') {
+                setMessage({
+                  type: 'info',
+                  text: 'Incoming request expired after 5 minutes — stock restored.',
+                });
+              }
+            }
+            sellerActionOrderIdRef.current = null;
+          }
+        }
+        return true;
+      } catch {
         return false;
       }
-      if (!res.ok) return false;
-      const json: SellerDashboardPayload = await res.json();
-      if (typeof json.server_time === 'string') {
-        const parsed = Date.parse(json.server_time);
-        if (!Number.isNaN(parsed)) {
-          setServerOffsetMs(parsed - Date.now());
-        }
-      }
-      const resolvedRoom = json.retailer.room_number;
-      window.localStorage.setItem(SELLER_ROOM_STORAGE_KEY, resolvedRoom);
-      rememberSellerOnDevice(resolvedRoom, json.retailer.seller_name);
-      setLoggedInRoom(resolvedRoom);
-      setDashboard(json);
-      setUpiDraft((prev) => (upiDirtyRef.current ? prev : json.retailer.upi_id));
-
-      const pendingOrder =
-        json.active_order?.order.status === 'pending_acceptance'
-          ? json.active_order.order
-          : null;
-
-      if (pendingOrder) {
-        if (pendingOrder.id !== lastAlertedOrderIdRef.current) {
-          lastAlertedOrderIdRef.current = pendingOrder.id;
-          startAlertChime();
-        }
-      } else {
-        if (lastAlertedOrderIdRef.current !== null) {
-          lastAlertedOrderIdRef.current = null;
-          stopAlertChime();
-        }
-      }
-      return true;
     },
     [rememberSellerOnDevice, startAlertChime, stopAlertChime]
   );
@@ -404,15 +538,21 @@ export function SellerApp() {
     };
   }, [loggedInRoom, realtimeToken, loadDashboard, fetchRealtimeToken]);
 
-  // Fallback poll (fast 2.5s when waiting for pending order / 5s otherwise)
+  // Fallback poll (fast 1.5s while a 5-min pending request is open; 3s/6s otherwise)
+  const hasPendingOrder =
+    dashboard?.active_order?.order.status === 'pending_acceptance';
   useEffect(() => {
     if (!loggedInRoom) return;
-    const intervalMs = realtimeConnected ? 6_000 : 3_000;
+    const intervalMs = hasPendingOrder
+      ? 1_500
+      : realtimeConnected
+        ? 6_000
+        : 3_000;
     const poll = setInterval(() => {
       void loadDashboard(loggedInRoom);
     }, intervalMs);
     return () => clearInterval(poll);
-  }, [loggedInRoom, realtimeConnected, loadDashboard]);
+  }, [loggedInRoom, hasPendingOrder, realtimeConnected, loadDashboard]);
 
   // Automatic last_seen heartbeat every 60 seconds while open
   const isOpen = dashboard?.retailer.is_open ?? false;
@@ -457,11 +597,11 @@ export function SellerApp() {
             type: 'success',
             text: `Room ${json.room_number} has been approved by Admin! Set your 4-digit PIN to enter your portal.`,
           });
-        } else if (json.status === 'none' || json.status === 'declined') {
+        } else if (json.status === 'declined') {
           setPendingRequestRoom(null);
           setMessage({
             type: 'error',
-            text: `Your request for Room ${pendingRequestRoom} was declined by Admin.`,
+            text: `Your request for Room ${pendingRequestRoom} was rejected by Admin.`,
           });
         }
       } catch {
@@ -512,11 +652,17 @@ export function SellerApp() {
       setRealtimeToken(
         typeof json.realtime_token === 'string' ? json.realtime_token : null
       );
-      upiDirtyRef.current = false;
+      settingsDirtyRef.current = false;
       setStockDrafts({});
       setPriceDrafts({});
+      setSaveFeedbacks({});
       lastAlertedOrderIdRef.current = null;
       await loadDashboard(room);
+    } catch (err) {
+      setMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Network error during login.',
+      });
     } finally {
       setBusy(false);
     }
@@ -561,6 +707,14 @@ export function SellerApp() {
       setMessage({
         type: 'info',
         text: `Request sent for Room ${submittedRoom}. Waiting for Admin offline phone verification & approval.`,
+      });
+    } catch (err) {
+      setMessage({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Network error submitting retailer request.',
       });
     } finally {
       setBusy(false);
@@ -608,15 +762,22 @@ export function SellerApp() {
       setRealtimeToken(
         typeof json.realtime_token === 'string' ? json.realtime_token : null
       );
-      upiDirtyRef.current = false;
+      settingsDirtyRef.current = false;
       setStockDrafts({});
       setPriceDrafts({});
+      setSaveFeedbacks({});
       lastAlertedOrderIdRef.current = null;
       setMessage({
         type: 'success',
         text: `PIN set for Room ${room}! Please add your UPI ID below to start receiving orders.`,
       });
       await loadDashboard(room);
+    } catch (err) {
+      setMessage({
+        type: 'error',
+        text:
+          err instanceof Error ? err.message : 'Network error setting PIN.',
+      });
     } finally {
       setBusy(false);
     }
@@ -646,7 +807,8 @@ export function SellerApp() {
     setRoomInput('');
     setPinInput('');
     setAuthTab('signin');
-    upiDirtyRef.current = false;
+    settingsDirtyRef.current = false;
+    setSaveFeedbacks({});
     lastAlertedOrderIdRef.current = null;
     if (options?.closeStore && prevRoom) {
       setMessage({
@@ -668,44 +830,105 @@ export function SellerApp() {
     setRecentSellers([]);
   };
 
-  const updateSettings = async (patch: {
-    is_open?: boolean;
-    offers_delivery?: boolean;
-    upi_id?: string;
-  }) => {
-    if (!loggedInRoom) return;
+  const updateSettings = async (
+    patch: {
+      is_open?: boolean;
+      offers_delivery?: boolean;
+      seller_name?: string;
+      upi_id?: string;
+    },
+    options?: { feedbackKey?: string; successText?: string }
+  ): Promise<boolean> => {
+    if (!loggedInRoom) return false;
+    const feedbackKey = options?.feedbackKey ?? 'settings-profile';
     setBusy(true);
     setMessage(null);
+    setScopedFeedback(feedbackKey, { state: 'saving', text: 'Saving...' });
     try {
       const res = await fetch('/api/seller/settings', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ room_number: loggedInRoom, ...patch }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setMessage({ type: 'error', text: json.error ?? 'Update failed.' });
-        return;
+        const errMsg = json.error ?? 'Failed to save retailer settings.';
+        setMessage({ type: 'error', text: errMsg });
+        setScopedFeedback(feedbackKey, { state: 'error', text: errMsg });
+        return false;
       }
-      if (patch.upi_id !== undefined) {
-        upiDirtyRef.current = false;
-        setMessage({ type: 'success', text: 'UPI ID updated.' });
+      if (
+        patch.seller_name !== undefined ||
+        patch.upi_id !== undefined ||
+        (patch.is_open !== undefined && patch.offers_delivery !== undefined)
+      ) {
+        settingsDirtyRef.current = false;
       }
+      const successMsg =
+        options?.successText ??
+        (patch.upi_id !== undefined && patch.seller_name === undefined
+          ? 'UPI ID saved.'
+          : 'Retailer settings saved.');
+      setMessage({ type: 'success', text: successMsg });
+      setScopedFeedback(feedbackKey, { state: 'saved', text: 'Saved' });
       await loadDashboard(loggedInRoom);
+      return true;
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Network error saving retailer settings.';
+      setMessage({ type: 'error', text: errMsg });
+      setScopedFeedback(feedbackKey, { state: 'error', text: errMsg });
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
+  const handleSaveSettingsForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loggedInRoom) return;
+    const cleanName = sellerNameDraft.trim();
+    const cleanUpi = upiDraft.trim();
+    if (!cleanName) {
+      const errMsg = 'Seller display name cannot be empty.';
+      setMessage({ type: 'error', text: errMsg });
+      setScopedFeedback('settings-profile', { state: 'error', text: errMsg });
+      return;
+    }
+    if (cleanUpi && !cleanUpi.includes('@')) {
+      const errMsg = 'Enter a valid UPI ID (e.g. room611a@upi).';
+      setMessage({ type: 'error', text: errMsg });
+      setScopedFeedback('settings-profile', { state: 'error', text: errMsg });
+      return;
+    }
+    await updateSettings(
+      {
+        seller_name: cleanName,
+        upi_id: cleanUpi || undefined,
+        is_open: isOpenDraft,
+        offers_delivery: offersDeliveryDraft,
+      },
+      {
+        feedbackKey: 'settings-profile',
+        successText: `Saved store profile & settings for Room ${loggedInRoom}.`,
+      }
+    );
+  };
+
   const saveListing = async (
     productId: string,
     quantity: number,
-    priceInr?: number | null
-  ) => {
-    if (!loggedInRoom) return;
+    priceInr?: number | null,
+    productName?: string
+  ): Promise<boolean> => {
+    if (!loggedInRoom) return false;
     const clamped = Math.max(0, Math.floor(quantity));
+    const feedbackKey = `listing:${productId}`;
     setBusy(true);
     setMessage(null);
+    setScopedFeedback(feedbackKey, { state: 'saving', text: 'Saving...' });
     try {
       const payload: Record<string, unknown> = {
         room_number: loggedInRoom,
@@ -720,13 +943,12 @@ export function SellerApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const json = await res.json();
-        setMessage({
-          type: 'error',
-          text: json.error ?? 'Listing update failed.',
-        });
-        return;
+        const errMsg = json.error ?? 'Listing update failed.';
+        setMessage({ type: 'error', text: errMsg });
+        setScopedFeedback(feedbackKey, { state: 'error', text: errMsg });
+        return false;
       }
       setStockDrafts((prev) => {
         const next = { ...prev };
@@ -738,7 +960,104 @@ export function SellerApp() {
         delete next[productId];
         return next;
       });
+      setMessage({
+        type: 'success',
+        text: `Saved ${productName ?? 'item'} (stock: ${clamped}${payload.price_inr ? `, ₹${payload.price_inr}` : ''}).`,
+      });
+      setScopedFeedback(feedbackKey, { state: 'saved', text: 'Saved' });
       await loadDashboard(loggedInRoom);
+      return true;
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Network error saving item.';
+      setMessage({ type: 'error', text: errMsg });
+      setScopedFeedback(feedbackKey, { state: 'error', text: errMsg });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveAllDirtyListings = async () => {
+    if (!loggedInRoom || !dashboard) return;
+    const dirtyItems = dashboard.products.filter((p) => {
+      const qtyStr = stockDrafts[p.id] ?? String(p.quantity);
+      const priceStr = priceDrafts[p.id] ?? String(p.effective_price_inr);
+      const qtyNum = Number(qtyStr);
+      const priceNum = Number(priceStr);
+      const validQty = qtyStr.trim() !== '' && Number.isFinite(qtyNum) && qtyNum >= 0;
+      const validPrice =
+        priceStr.trim() !== '' && Number.isFinite(priceNum) && priceNum > 0;
+      return (
+        validQty &&
+        validPrice &&
+        (Math.floor(qtyNum) !== p.quantity ||
+          Math.round(priceNum) !== p.effective_price_inr)
+      );
+    });
+    if (dirtyItems.length === 0) return;
+
+    setBusy(true);
+    setMessage(null);
+    setScopedFeedback('catalog-bulk', {
+      state: 'saving',
+      text: `Saving ${dirtyItems.length}...`,
+    });
+    let savedCount = 0;
+    try {
+      for (const p of dirtyItems) {
+        const qtyVal = Math.max(
+          0,
+          Math.floor(Number(stockDrafts[p.id] ?? p.quantity))
+        );
+        const priceVal = Math.round(
+          Number(priceDrafts[p.id] ?? p.effective_price_inr)
+        );
+        const res = await fetch('/api/seller/stock', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            room_number: loggedInRoom,
+            product_id: p.id,
+            quantity: qtyVal,
+            price_inr: priceVal,
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const errMsg = json.error ?? `Failed to save ${p.name}.`;
+          setScopedFeedback(`listing:${p.id}`, { state: 'error', text: errMsg });
+          setScopedFeedback('catalog-bulk', { state: 'error', text: errMsg });
+          setMessage({ type: 'error', text: errMsg });
+          await loadDashboard(loggedInRoom);
+          return;
+        }
+        setStockDrafts((prev) => {
+          const next = { ...prev };
+          delete next[p.id];
+          return next;
+        });
+        setPriceDrafts((prev) => {
+          const next = { ...prev };
+          delete next[p.id];
+          return next;
+        });
+        setScopedFeedback(`listing:${p.id}`, { state: 'saved', text: 'Saved' });
+        savedCount += 1;
+      }
+      setMessage({
+        type: 'success',
+        text: `Saved ${savedCount} catalog item${savedCount === 1 ? '' : 's'}.`,
+      });
+      setScopedFeedback('catalog-bulk', { state: 'saved', text: 'Saved' });
+      await loadDashboard(loggedInRoom);
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Network error saving catalog changes.';
+      setMessage({ type: 'error', text: errMsg });
+      setScopedFeedback('catalog-bulk', { state: 'error', text: errMsg });
     } finally {
       setBusy(false);
     }
@@ -751,6 +1070,10 @@ export function SellerApp() {
     if (!loggedInRoom || !file) return;
     setBusy(true);
     setMessage(null);
+    setScopedFeedback(`listing:${productId}`, {
+      state: 'saving',
+      text: 'Saving...',
+    });
     try {
       const formData = new FormData();
       formData.append('room_number', loggedInRoom);
@@ -760,11 +1083,13 @@ export function SellerApp() {
         method: 'POST',
         body: formData,
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setMessage({
-          type: 'error',
-          text: json.error ?? 'Image upload failed.',
+        const errMsg = json.error ?? 'Image upload failed.';
+        setMessage({ type: 'error', text: errMsg });
+        setScopedFeedback(`listing:${productId}`, {
+          state: 'error',
+          text: errMsg,
         });
         return;
       }
@@ -772,7 +1097,19 @@ export function SellerApp() {
         type: 'success',
         text: 'Product image updated on storefront!',
       });
+      setScopedFeedback(`listing:${productId}`, {
+        state: 'saved',
+        text: 'Saved',
+      });
       await loadDashboard(loggedInRoom);
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Network error uploading image.';
+      setMessage({ type: 'error', text: errMsg });
+      setScopedFeedback(`listing:${productId}`, {
+        state: 'error',
+        text: errMsg,
+      });
     } finally {
       setBusy(false);
     }
@@ -783,6 +1120,7 @@ export function SellerApp() {
     if (!loggedInRoom) return;
     setBusy(true);
     setMessage(null);
+    setScopedFeedback('product-create', { state: 'saving', text: 'Saving...' });
     try {
       const res = await fetch('/api/seller/products', {
         method: 'POST',
@@ -795,12 +1133,11 @@ export function SellerApp() {
           quantity: Math.max(0, Math.floor(Number(newProdQty) || 0)),
         }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setMessage({
-          type: 'error',
-          text: json.error ?? 'Failed to add product.',
-        });
+        const errMsg = json.error ?? 'Failed to add product.';
+        setMessage({ type: 'error', text: errMsg });
+        setScopedFeedback('product-create', { state: 'error', text: errMsg });
         return;
       }
 
@@ -809,10 +1146,25 @@ export function SellerApp() {
         formData.append('room_number', loggedInRoom);
         formData.append('product_id', json.product.id);
         formData.append('file', newProdImageFile);
-        await fetch('/api/seller/upload', {
+        const uploadRes = await fetch('/api/seller/upload', {
           method: 'POST',
           body: formData,
         });
+        if (!uploadRes.ok) {
+          const uploadErr = await uploadRes.json().catch(() => ({}));
+          setMessage({
+            type: 'error',
+            text:
+              uploadErr.error ??
+              `"${json.product.name}" was saved, but image upload failed.`,
+          });
+          setScopedFeedback('product-create', {
+            state: 'error',
+            text: 'Saved without photo',
+          });
+          await loadDashboard(loggedInRoom);
+          return;
+        }
       }
 
       setNewProdName('');
@@ -823,7 +1175,13 @@ export function SellerApp() {
         type: 'success',
         text: `"${json.product.name}" is now live on the storefront at ₹${json.product.uniform_price_inr}!`,
       });
+      setScopedFeedback('product-create', { state: 'saved', text: 'Saved' });
       await loadDashboard(loggedInRoom);
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Network error saving product.';
+      setMessage({ type: 'error', text: errMsg });
+      setScopedFeedback('product-create', { state: 'error', text: errMsg });
     } finally {
       setBusy(false);
     }
@@ -831,19 +1189,21 @@ export function SellerApp() {
 
   const handleAcceptOrder = async () => {
     if (!loggedInRoom || !dashboard?.active_order) return;
+    const targetOrderId = dashboard.active_order.order.id;
+    sellerActionOrderIdRef.current = targetOrderId;
     stopAlertChime();
     setBusy(true);
     setMessage(null);
     try {
       const res = await fetch(
-        `/api/seller/orders/${dashboard.active_order.order.id}/accept`,
+        `/api/seller/orders/${targetOrderId}/accept`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ room_number: loggedInRoom }),
         }
       );
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setMessage({
           type: 'error',
@@ -857,6 +1217,14 @@ export function SellerApp() {
         text: 'Buy request accepted! Ask the buyer for their verification letter at handover.',
       });
       await loadDashboard(loggedInRoom);
+    } catch (err) {
+      setMessage({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Network error accepting buy request.',
+      });
     } finally {
       setBusy(false);
     }
@@ -876,7 +1244,7 @@ export function SellerApp() {
           body: JSON.stringify({ room_number: loggedInRoom, letter }),
         }
       );
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setMessage({
           type: 'error',
@@ -899,6 +1267,14 @@ export function SellerApp() {
         });
       }
       await loadDashboard(loggedInRoom);
+    } catch (err) {
+      setMessage({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Network error verifying handover.',
+      });
     } finally {
       setBusy(false);
     }
@@ -906,6 +1282,8 @@ export function SellerApp() {
 
   const handleRefuseOrder = async () => {
     if (!loggedInRoom || !dashboard?.active_order) return;
+    const targetOrderId = dashboard.active_order.order.id;
+    sellerActionOrderIdRef.current = targetOrderId;
     stopAlertChime();
     const wasPending =
       dashboard.active_order.order.status === 'pending_acceptance';
@@ -913,14 +1291,14 @@ export function SellerApp() {
     setMessage(null);
     try {
       const res = await fetch(
-        `/api/seller/orders/${dashboard.active_order.order.id}/refuse`,
+        `/api/seller/orders/${targetOrderId}/refuse`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ room_number: loggedInRoom }),
         }
       );
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setMessage({ type: 'error', text: json.error ?? 'Action failed.' });
         return;
@@ -951,6 +1329,12 @@ export function SellerApp() {
       }
       setStockDrafts({});
       await loadDashboard(loggedInRoom);
+    } catch (err) {
+      setMessage({
+        type: 'error',
+        text:
+          err instanceof Error ? err.message : 'Network error updating order.',
+      });
     } finally {
       setBusy(false);
     }
@@ -966,7 +1350,7 @@ export function SellerApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ room_number: loggedInRoom }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setMessage({
           type: 'error',
@@ -979,6 +1363,14 @@ export function SellerApp() {
         text: 'Reward marked given! +₹10 Credit applied (dues reduced first, surplus added to credit).',
       });
       await loadDashboard(loggedInRoom);
+    } catch (err) {
+      setMessage({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Network error fulfilling reward.',
+      });
     } finally {
       setBusy(false);
     }
@@ -1024,10 +1416,50 @@ export function SellerApp() {
             1000
         )
       : 0;
+  const pendingExpiresInSec =
+    activeOrder && isPendingAcceptance && effectiveNowMs > 0
+      ? Math.max(
+          0,
+          Math.min(
+            PENDING_REQUEST_EXPIRY_MS / 1000,
+            (new Date(activeOrder.order.expires_at).getTime() -
+              effectiveNowMs) /
+              1000
+          )
+        )
+      : 0;
   const chimeSecondsLeft =
     chimeActive && chimeEndsAtMs > 0 && nowMs > 0
       ? Math.max(0, Math.ceil((chimeEndsAtMs - nowMs) / 1000))
       : 0;
+
+  // Trigger a clean refresh as soon as a 5-minute pending request hits 0:00
+  useEffect(() => {
+    if (
+      !loggedInRoom ||
+      !activeOrder ||
+      !isPendingAcceptance ||
+      effectiveNowMs <= 0
+    ) {
+      return;
+    }
+    if (
+      pendingExpiresInSec <= 0 &&
+      expiredRefreshOrderIdRef.current !== activeOrder.order.id
+    ) {
+      expiredRefreshOrderIdRef.current = activeOrder.order.id;
+      stopAlertChime();
+      void loadDashboard(loggedInRoom);
+    }
+  }, [
+    loggedInRoom,
+    activeOrder,
+    isPendingAcceptance,
+    effectiveNowMs,
+    pendingExpiresInSec,
+    stopAlertChime,
+    loadDashboard,
+  ]);
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--hd-bg)] text-[var(--hd-text)]">
@@ -1035,17 +1467,93 @@ export function SellerApp() {
         variant="retailer"
         rightSlot={
           loggedInRoom ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleLogout({ switchAccount: true })}
-              className="rounded-lg border border-black/15 bg-white/90 px-2.5 py-1.5 text-xs font-extrabold text-[#1C1C1C] transition hover:bg-white disabled:opacity-50 dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#06B6D4]"
-            >
-              Switch Seller
-            </button>
+            <div className="flex items-center gap-1.5">
+              {activeOrder && isPendingAcceptance && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2 py-1 text-[11px] font-black text-white shadow-xs"
+                  title="Incoming consumer request remaining acceptance window"
+                >
+                  <span className="animate-pulse">●</span>
+                  <span className="font-mono">
+                    {formatCountdown(pendingExpiresInSec)}
+                  </span>
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleLogout({ switchAccount: true })}
+                className="rounded-lg border border-black/15 bg-white/90 px-2.5 py-1.5 text-xs font-extrabold text-[#1C1C1C] transition hover:bg-white disabled:opacity-50 dark:border-[#1E293B] dark:bg-[#0B1120] dark:text-[#06B6D4]"
+              >
+                Switch Seller
+              </button>
+            </div>
           ) : undefined
         }
       />
+
+      {/* Sticky Retailer Top Status Bar for Incoming 5-Minute Requests */}
+      {loggedInRoom && activeOrder && isPendingAcceptance && (
+        <div
+          role="region"
+          aria-label="Incoming request status bar"
+          className="sticky top-[53px] z-20 border-b border-amber-500/70 bg-amber-50/95 px-3.5 py-2 text-[#1C1C1C] shadow-xs backdrop-blur-sm dark:border-amber-500/40 dark:bg-[#1A2238]/95 dark:text-[#F1F5F9]"
+        >
+          <div className="mx-auto flex max-w-2xl flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs font-black">
+                <span className="rounded bg-amber-600 px-1.5 py-0.5 text-[10px] uppercase text-white">
+                  Incoming Request
+                </span>
+                <span>₹{activeOrder.order.total_payable_inr}</span>
+                <span className="text-[11px] font-semibold text-[var(--hd-text-secondary)]">
+                  •{' '}
+                  {activeOrder.order.delivery_type === 'delivery'
+                    ? `Room ${activeOrder.order.consumer_room}`
+                    : 'Self-Pickup'}{' '}
+                  •{' '}
+                  {activeOrder.items.reduce((s, i) => s + i.quantity, 0)} item(s)
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                Respond in{' '}
+                <span className="font-mono font-black">
+                  {formatCountdown(pendingExpiresInSec)}
+                </span>{' '}
+                (5m window)
+                {chimeActive && (
+                  <button
+                    type="button"
+                    onClick={stopAlertChime}
+                    className="ml-2 rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-black text-white"
+                  >
+                    🔔 Stop Beep ({chimeSecondsLeft}s)
+                  </button>
+                )}
+              </p>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleAcceptOrder}
+                className="rounded-lg bg-[#0C831F] px-3 py-1.5 text-xs font-extrabold text-white transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+              >
+                Accept
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleRefuseOrder}
+                className="rounded-lg border border-red-400/80 bg-white px-3 py-1.5 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:bg-[#0B1120] dark:text-red-300"
+              >
+                Decline
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 px-4 py-5">
         {!loggedInRoom ? (
@@ -1320,10 +1828,10 @@ export function SellerApp() {
                   Request Sent for Room {pendingRequestRoom}
                 </h1>
                 <p className="text-xs text-[var(--hd-text-secondary)]">
-                  Your Room Number and Mobile Number have been sent to Admin for
-                  offline phone verification. Once Admin clicks{' '}
-                  <strong>Accept</strong>, this screen will automatically
-                  prompt you to set your 4-digit PIN.
+                  Your Room Number and Mobile Number have been sent to Admin and
+                  are waiting for Admin approval. Once Admin clicks{' '}
+                  <strong>Approve</strong> on the Admin dashboard, this screen
+                  will automatically prompt you to set your 4-digit PIN.
                 </p>
                 <div className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] p-3 text-xs font-semibold text-[var(--hd-text-secondary)]">
                   Checking approval status automatically every 3 seconds...
@@ -1421,7 +1929,7 @@ export function SellerApp() {
                       id="reg-reason"
                       type="text"
                       maxLength={140}
-                      placeholder="e.g. Late-night snacks & drinks in Room 611A"
+                      placeholder="e.g. Late-night snacks, desserts & others in Room 611A"
                       value={regReason}
                       onChange={(e) => setRegReason(e.target.value)}
                       className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
@@ -1674,7 +2182,15 @@ export function SellerApp() {
                     type="button"
                     disabled={busy}
                     onClick={() =>
-                      updateSettings({ is_open: !retailer.is_open })
+                      void updateSettings(
+                        { is_open: !retailer.is_open },
+                        {
+                          feedbackKey: 'settings-profile',
+                          successText: !retailer.is_open
+                            ? `Room ${retailer.room_number} is now OPEN for orders.`
+                            : `Room ${retailer.room_number} is now CLOSED.`,
+                        }
+                      )
                     }
                     className={`rounded-xl px-3 py-2.5 text-xs font-extrabold transition active:scale-95 ${
                       retailer.is_open
@@ -1688,9 +2204,15 @@ export function SellerApp() {
                     type="button"
                     disabled={busy}
                     onClick={() =>
-                      updateSettings({
-                        offers_delivery: !retailer.offers_delivery,
-                      })
+                      void updateSettings(
+                        { offers_delivery: !retailer.offers_delivery },
+                        {
+                          feedbackKey: 'settings-profile',
+                          successText: !retailer.offers_delivery
+                            ? 'Room-to-Room Delivery (+₹5) enabled.'
+                            : 'Switched to Self-Pickup only.',
+                        }
+                      )
                     }
                     className={`rounded-xl px-3 py-2.5 text-xs font-extrabold transition active:scale-95 ${
                       retailer.offers_delivery
@@ -1704,7 +2226,7 @@ export function SellerApp() {
                   </button>
                 </div>
 
-                {/* Editable UPI ID */}
+                {/* Editable Store Profile, Room Details & Payout Settings */}
                 {!retailer.upi_id.trim() && (
                   <div
                     role="alert"
@@ -1714,39 +2236,119 @@ export function SellerApp() {
                     you after you accept orders.
                   </div>
                 )}
-                <div className="mt-3 flex items-end gap-2">
-                  <div className="flex-1">
-                    <label
-                      htmlFor="seller-upi-input"
-                      className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
-                    >
-                      Your Seller UPI ID (shown to buyers after you accept)
-                    </label>
-                    <input
-                      id="seller-upi-input"
-                      type="text"
-                      placeholder="e.g. room611a@upi"
-                      value={upiDraft}
-                      onChange={(e) => {
-                        upiDirtyRef.current = true;
-                        setUpiDraft(e.target.value);
-                      }}
-                      className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 font-mono text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
-                    />
+                <form
+                  onSubmit={handleSaveSettingsForm}
+                  className="mt-3 space-y-2.5 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/40 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-black uppercase tracking-wider text-[var(--hd-text-secondary)]">
+                      Store Profile &amp; Configuration
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold text-[var(--hd-text-secondary)]">
+                      <span className="rounded-full bg-[var(--hd-surface)] px-2 py-0.5 font-mono">
+                        Room {retailer.room_number} (locked)
+                      </span>
+                      {retailer.phone_number && (
+                        <span className="rounded-full bg-[var(--hd-surface)] px-2 py-0.5 font-mono">
+                          {retailer.phone_number}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={
-                      busy ||
-                      !upiDraft.trim() ||
-                      upiDraft.trim() === retailer.upi_id
-                    }
-                    onClick={() => updateSettings({ upi_id: upiDraft.trim() })}
-                    className="rounded-xl bg-[#0C831F] px-3.5 py-2 text-xs font-extrabold text-white disabled:opacity-40 dark:bg-[#06B6D4] dark:text-[#0B1120]"
-                  >
-                    Save UPI
-                  </button>
-                </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="seller-name-input"
+                        className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
+                      >
+                        Seller / Store Display Name
+                      </label>
+                      <input
+                        id="seller-name-input"
+                        type="text"
+                        required
+                        placeholder="e.g. Aarav (Room 101)"
+                        value={sellerNameDraft}
+                        onChange={(e) => {
+                          settingsDirtyRef.current = true;
+                          setSellerNameDraft(e.target.value);
+                        }}
+                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="seller-upi-input"
+                        className="block text-[11px] font-bold text-[var(--hd-text-secondary)]"
+                      >
+                        Seller UPI ID (shown after acceptance)
+                      </label>
+                      <input
+                        id="seller-upi-input"
+                        type="text"
+                        placeholder="e.g. room611a@upi"
+                        value={upiDraft}
+                        onChange={(e) => {
+                          settingsDirtyRef.current = true;
+                          setUpiDraft(e.target.value);
+                        }}
+                        className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 font-mono text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-3 text-xs font-bold">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={isOpenDraft}
+                          onChange={(e) => {
+                            settingsDirtyRef.current = true;
+                            setIsOpenDraft(e.target.checked);
+                          }}
+                          className="h-3.5 w-3.5 accent-[#0C831F] dark:accent-[#06B6D4]"
+                        />
+                        <span>Open for Orders</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={offersDeliveryDraft}
+                          onChange={(e) => {
+                            settingsDirtyRef.current = true;
+                            setOffersDeliveryDraft(e.target.checked);
+                          }}
+                          className="h-3.5 w-3.5 accent-[#0C831F] dark:accent-[#06B6D4]"
+                        />
+                        <span>Room-to-Room Delivery (+₹5)</span>
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <SaveStatusPill
+                        feedback={saveFeedbacks['settings-profile']}
+                      />
+                      <button
+                        type="submit"
+                        disabled={
+                          busy ||
+                          !sellerNameDraft.trim() ||
+                          (sellerNameDraft.trim() === retailer.seller_name &&
+                            upiDraft.trim() === retailer.upi_id &&
+                            isOpenDraft === retailer.is_open &&
+                            offersDeliveryDraft === retailer.offers_delivery)
+                        }
+                        className="rounded-xl bg-[#0C831F] px-3.5 py-2 text-xs font-extrabold text-white disabled:opacity-40 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                      >
+                        {saveFeedbacks['settings-profile']?.state === 'saving'
+                          ? 'Saving...'
+                          : 'Save Settings'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
               </section>
             )}
 
@@ -1843,7 +2445,7 @@ export function SellerApp() {
               </section>
             )}
 
-            {/* Incoming Buy Request Notification (10s Chime + Accept/Decline) */}
+            {/* Incoming Buy Request Notification (15s Beep + 5m Countdown + Accept/Decline) */}
             {activeOrder && isPendingAcceptance ? (
               <section
                 role="alert"
@@ -1856,11 +2458,11 @@ export function SellerApp() {
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-600 px-2.5 py-0.5 text-[10px] font-black uppercase text-white">
-                        Incoming Buy Request
+                        Incoming Buy Request • 5m Window
                       </span>
                       {chimeActive && (
                         <span className="animate-pulse rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-black text-white">
-                          🔔 Alert Ringing ({chimeSecondsLeft}s — click to stop)
+                          🔔 Alert Beeping ({chimeSecondsLeft}s — click to stop)
                         </span>
                       )}
                     </div>
@@ -1871,6 +2473,12 @@ export function SellerApp() {
                     </p>
                   </div>
                   <div className="text-right">
+                    <p className="text-[11px] font-bold text-amber-900 dark:text-amber-300">
+                      Respond in{' '}
+                      <span className="font-mono font-black">
+                        {formatCountdown(pendingExpiresInSec)}
+                      </span>
+                    </p>
                     <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
                       Commission: ₹{activeOrder.order.commission_inr}
                     </p>
@@ -2038,29 +2646,83 @@ export function SellerApp() {
             {/* Self-Serve Inventory, Pricing & Image Manager */}
             {dashboard && (
               <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-black">
-                    My Catalog, Prices &amp; Stock ({dashboard.products.length}{' '}
-                    items)
-                  </h2>
-                  <span className="text-[11px] text-[var(--hd-text-secondary)]">
-                    Self-serve pricing &amp; images
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-black">
+                      My Catalog, Prices &amp; Stock ({dashboard.products.length}{' '}
+                      items)
+                    </h2>
+                    <span className="text-[11px] text-[var(--hd-text-secondary)]">
+                      Self-serve pricing &amp; images
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SaveStatusPill feedback={saveFeedbacks['catalog-bulk']} />
+                    {(() => {
+                      const dirtyCount = dashboard.products.filter((p) => {
+                        const qtyStr = stockDrafts[p.id] ?? String(p.quantity);
+                        const priceStr =
+                          priceDrafts[p.id] ?? String(p.effective_price_inr);
+                        const qtyNum = Number(qtyStr);
+                        const priceNum = Number(priceStr);
+                        const validQty =
+                          qtyStr.trim() !== '' &&
+                          Number.isFinite(qtyNum) &&
+                          qtyNum >= 0;
+                        const validPrice =
+                          priceStr.trim() !== '' &&
+                          Number.isFinite(priceNum) &&
+                          priceNum > 0;
+                        return (
+                          validQty &&
+                          validPrice &&
+                          (Math.floor(qtyNum) !== p.quantity ||
+                            Math.round(priceNum) !== p.effective_price_inr)
+                        );
+                      }).length;
+                      return dirtyCount > 0 ? (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void saveAllDirtyListings()}
+                          className="rounded-xl bg-[#0C831F] px-3 py-1.5 text-xs font-extrabold text-white disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                        >
+                          Save All Changes ({dirtyCount})
+                        </button>
+                      ) : null;
+                    })()}
+                  </div>
                 </div>
 
                 <div className="mt-3 divide-y divide-[var(--hd-border)]">
                   {dashboard.products.map((p) => {
-                    const qtyDraft = stockDrafts[p.id] ?? p.quantity;
+                    const qtyDraftStr = stockDrafts[p.id] ?? String(p.quantity);
+                    const parsedQty = Number(qtyDraftStr);
+                    const validQty =
+                      qtyDraftStr.trim() !== '' &&
+                      Number.isFinite(parsedQty) &&
+                      parsedQty >= 0;
+                    const resolvedQty = validQty
+                      ? Math.floor(parsedQty)
+                      : p.quantity;
+
                     const priceDraftStr =
                       priceDrafts[p.id] ?? String(p.effective_price_inr);
                     const parsedPrice = Number(priceDraftStr);
                     const validPrice =
-                      Number.isFinite(parsedPrice) && parsedPrice > 0
-                        ? Math.round(parsedPrice)
-                        : p.effective_price_inr;
+                      priceDraftStr.trim() !== '' &&
+                      Number.isFinite(parsedPrice) &&
+                      parsedPrice > 0;
+                    const resolvedPrice = validPrice
+                      ? Math.round(parsedPrice)
+                      : p.effective_price_inr;
+
                     const dirty =
-                      qtyDraft !== p.quantity ||
-                      validPrice !== p.effective_price_inr;
+                      validQty &&
+                      validPrice &&
+                      (resolvedQty !== p.quantity ||
+                        resolvedPrice !== p.effective_price_inr);
+                    const rowFeedback = saveFeedbacks[`listing:${p.id}`];
 
                     return (
                       <div
@@ -2076,7 +2738,10 @@ export function SellerApp() {
                             size="sm"
                           />
                           <div className="min-w-0 flex-1">
-                            <p className="truncate font-bold">{p.name}</p>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="truncate font-bold">{p.name}</p>
+                              <SaveStatusPill feedback={rowFeedback} />
+                            </div>
                             <p className="text-[11px] text-[var(--hd-text-secondary)]">
                               ₹{p.effective_price_inr} • Live stock:{' '}
                               <strong>{p.quantity}</strong>
@@ -2130,10 +2795,11 @@ export function SellerApp() {
                             type="button"
                             disabled={busy}
                             onClick={() =>
-                              saveListing(
+                              void saveListing(
                                 p.id,
                                 Math.max(0, p.quantity - 1),
-                                validPrice
+                                resolvedPrice,
+                                p.name
                               )
                             }
                             aria-label={`Decrease ${p.name} stock`}
@@ -2144,14 +2810,11 @@ export function SellerApp() {
                           <input
                             type="number"
                             min={0}
-                            value={qtyDraft}
+                            value={qtyDraftStr}
                             onChange={(e) =>
                               setStockDrafts((prev) => ({
                                 ...prev,
-                                [p.id]: Math.max(
-                                  0,
-                                  Math.floor(Number(e.target.value) || 0)
-                                ),
+                                [p.id]: e.target.value,
                               }))
                             }
                             aria-label={`${p.name} quantity`}
@@ -2161,25 +2824,35 @@ export function SellerApp() {
                             type="button"
                             disabled={busy}
                             onClick={() =>
-                              saveListing(p.id, p.quantity + 1, validPrice)
+                              void saveListing(
+                                p.id,
+                                p.quantity + 1,
+                                resolvedPrice,
+                                p.name
+                              )
                             }
                             aria-label={`Increase ${p.name} stock`}
                             className="h-8 w-8 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-surface-muted)] font-black"
                           >
                             +
                           </button>
-                          {dirty && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() =>
-                                saveListing(p.id, qtyDraft, validPrice)
-                              }
-                              className="h-8 rounded-lg bg-[#0C831F] px-2.5 font-extrabold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
-                            >
-                              Save
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            disabled={busy || !dirty}
+                            onClick={() =>
+                              void saveListing(
+                                p.id,
+                                resolvedQty,
+                                resolvedPrice,
+                                p.name
+                              )
+                            }
+                            className="h-8 rounded-lg bg-[#0C831F] px-2.5 font-extrabold text-white disabled:opacity-40 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                          >
+                            {rowFeedback?.state === 'saving'
+                              ? 'Saving...'
+                              : 'Save'}
+                          </button>
                         </div>
                       </div>
                     );
@@ -2190,9 +2863,12 @@ export function SellerApp() {
 
             {/* Self-Serve Add New Product (Live Immediately) */}
             <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
-              <h2 className="text-sm font-black">
-                Add New Product (Instant Live Listing)
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-black">
+                  Add New Product (Instant Live Listing)
+                </h2>
+                <SaveStatusPill feedback={saveFeedbacks['product-create']} />
+              </div>
               <p className="mt-0.5 text-xs text-[var(--hd-text-secondary)]">
                 Add your own products, set your price and stock, and upload an
                 optional photo. Items go live immediately without admin approval.
@@ -2204,7 +2880,7 @@ export function SellerApp() {
                 <input
                   type="text"
                   required
-                  placeholder="Item name (e.g. Cup Noodles)"
+                  placeholder="Item name (e.g. Classic Chips)"
                   value={newProdName}
                   onChange={(e) => setNewProdName(e.target.value)}
                   className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-semibold sm:col-span-2"
@@ -2215,11 +2891,11 @@ export function SellerApp() {
                     setNewProdCategory(e.target.value as ProductCategory)
                   }
                   className="rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2 text-xs font-semibold"
+                  aria-label="Product category"
                 >
-                  <option value="noodles">Noodles</option>
                   <option value="snacks">Snacks</option>
-                  <option value="drinks">Drinks</option>
-                  <option value="stationery">Stationery</option>
+                  <option value="others">Others</option>
+                  <option value="desserts">Desserts</option>
                 </select>
                 <input
                   type="number"
@@ -2255,10 +2931,64 @@ export function SellerApp() {
                   disabled={busy || !newProdName.trim() || !newProdPrice}
                   className="rounded-xl bg-[#0C831F] px-4 py-2 text-xs font-extrabold text-white disabled:opacity-50 sm:col-span-6 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                 >
-                  Add Product to Storefront
+                  {saveFeedbacks['product-create']?.state === 'saving'
+                    ? 'Saving Product...'
+                    : 'Save & Publish Product'}
                 </button>
               </form>
             </section>
+
+            {/* Recent Requests & Orders History (shows cancelled/expired/completed updates) */}
+            {dashboard && dashboard.recent_orders.length > 0 && (
+              <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
+                <h2 className="text-sm font-black">
+                  Recent Requests &amp; Orders
+                </h2>
+                <ul className="mt-2.5 space-y-2 text-xs">
+                  {dashboard.recent_orders.slice(0, 8).map((v) => {
+                    const statusLabel =
+                      v.order.status === 'cancelled_buyer'
+                        ? 'Cancelled by Consumer'
+                        : v.order.status === 'pending_acceptance'
+                          ? 'Pending (5m)'
+                          : v.order.status === 'refused_seller'
+                            ? 'Declined / Refused'
+                            : v.order.status === 'expired'
+                              ? 'Expired'
+                              : v.order.status;
+                    return (
+                      <li
+                        key={v.order.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--hd-surface-muted)] px-3 py-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-bold">
+                            ₹{v.order.total_payable_inr} •{' '}
+                            {v.items
+                              .map((i) => `${i.product_name}×${i.quantity}`)
+                              .join(', ')}
+                          </p>
+                          <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                            {formatISTDateTime(v.order.created_at)}
+                          </p>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
+                            v.order.status === 'cancelled_buyer'
+                              ? 'bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300'
+                              : v.order.status === 'completed'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-cyan-500/20 dark:text-cyan-300'
+                                : 'bg-[var(--hd-surface)] text-[var(--hd-text-secondary)]'
+                          }`}
+                        >
+                          {statusLabel}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            )}
           </>
         )}
       </main>

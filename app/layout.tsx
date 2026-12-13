@@ -5,7 +5,7 @@ import './globals.css';
 export const metadata: Metadata = {
   title: 'KNOCK-KNOCK — Room-to-Room Quick Commerce',
   description:
-    'Mobile-first hostel room-to-room quick-commerce for instant late-night snacks, drinks, noodles & stationery.',
+    'Mobile-first hostel room-to-room quick-commerce for instant late-night snacks, desserts & others.',
   applicationName: 'KNOCK-KNOCK',
   appleWebApp: {
     capable: true,

@@ -2,6 +2,18 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  getEngine,
+  isUsingSupabaseBackend,
+} from '@/lib/server/engine-instance';
+import { assertValidSupabaseConfig } from '@/lib/supabase/config';
+import { SupabaseHostelDropService } from '@/lib/supabase/service';
+import {
+  PRODUCT_CATEGORIES,
+  isValidProductCategory,
+  normalizeProductCategory,
+} from './constants';
+import type { ProductCategory } from './types';
+import {
   createDemoSeedData,
   createInitialProducts,
   createSeededRepository,
@@ -422,6 +434,58 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
     const dev = await repo.getConsumerDevice('dev-exp');
     expect(dev?.current_streak).toBe(0);
   });
+
+  it('keeps pending_acceptance requests visible for 5 minutes (300s) and cancels cleanly on consumer withdrawal', async () => {
+    const clock = createClock();
+    const repo = createSeededRepository(new Date(clock.now()).toISOString());
+    const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+
+    const req1 = await engine.placeOrder({
+      device_id: 'dev-pending-5m',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
+    });
+    expect(req1.order.status).toBe('pending_acceptance');
+    const createdMs = new Date(req1.order.created_at).getTime();
+    const expiresMs = new Date(req1.order.expires_at).getTime();
+    expect(expiresMs - createdMs).toBe(5 * 60 * 1000);
+
+    // Still visible and actionable at 4m59s
+    clock.advanceMinutes(4);
+    await engine.heartbeatRetailer('101');
+    const sellerBeforeExpiry = await engine.getSellerDashboardData('101');
+    expect(sellerBeforeExpiry.active_order?.order.id).toBe(req1.order.id);
+    expect(sellerBeforeExpiry.active_order?.order.status).toBe(
+      'pending_acceptance'
+    );
+
+    // Consumer cancels while pending -> immediately cleared on seller dashboard, 0 strikes, stock restored
+    const cancelled = await engine.cancelOrderByBuyer(
+      req1.order.id,
+      'dev-pending-5m'
+    );
+    expect(cancelled.order.status).toBe('cancelled_buyer');
+    expect(cancelled.consumer.strikes_count).toBe(0);
+    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
+
+    const sellerAfterCancel = await engine.getSellerDashboardData('101');
+    expect(sellerAfterCancel.active_order).toBeNull();
+    expect(sellerAfterCancel.recent_orders[0]?.order.status).toBe(
+      'cancelled_buyer'
+    );
+
+    // Second request expires after 5 minutes (300s) if unaccepted
+    const req2 = await engine.placeOrder({
+      device_id: 'dev-pending-5m',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
+    });
+    expect(req2.order.status).toBe('pending_acceptance');
+    clock.advanceMinutes(5);
+    const expired = await engine.expireStaleOrders();
+    expect(expired.some((o) => o.id === req2.order.id)).toBe(true);
+    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
+  });
 });
 
 describe('Refusals, Rerouting & Buyer Cancellations', () => {
@@ -786,7 +850,7 @@ describe('Admin Controls, Refusal Flagging & Seller Auth', () => {
 
     const selfServe = await engine.addProductForAudit({
       name: 'Cup Noodles Veg',
-      category: 'noodles',
+      category: 'snacks',
       uniform_price_inr: 45,
       created_by_room: '101',
     });
@@ -973,6 +1037,279 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     );
     expect(rpcSql).toContain(
       'REVOKE ALL ON FUNCTION public.place_order(text, jsonb, text, text, text[], text) FROM PUBLIC, anon, authenticated;'
+    );
+  });
+
+  it('restricts all products and writes strictly to snacks, others, and desserts', async () => {
+    expect([...PRODUCT_CATEGORIES]).toEqual(['snacks', 'others', 'desserts']);
+    const allowed = new Set<string>(PRODUCT_CATEGORIES);
+    const seen = new Set<string>();
+
+    for (const item of MASTER_CATALOG) {
+      expect(allowed.has(item.category)).toBe(true);
+      seen.add(item.category);
+    }
+    expect(seen).toEqual(allowed);
+
+    const seedSql = readFileSync(
+      resolve(process.cwd(), 'supabase/seed.sql'),
+      'utf8'
+    );
+    expect(seedSql).not.toMatch(
+      /'[^']+',\s*'[^']+',\s*'(noodles|drinks|stationery)'/
+    );
+
+    const migrationSql = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0010_restrict_product_categories.sql'
+      ),
+      'utf8'
+    );
+    expect(migrationSql).toContain(
+      "CHECK (category IN ('snacks', 'others', 'desserts'))"
+    );
+
+    expect(isValidProductCategory('snacks')).toBe(true);
+    expect(isValidProductCategory('others')).toBe(true);
+    expect(isValidProductCategory('desserts')).toBe(true);
+    expect(isValidProductCategory('noodles')).toBe(false);
+    expect(isValidProductCategory('drinks')).toBe(false);
+    expect(isValidProductCategory('stationery')).toBe(false);
+
+    expect(normalizeProductCategory('noodles', 'maggi')).toBe('snacks');
+    expect(normalizeProductCategory('drinks', 'coca-cola')).toBe('others');
+    expect(normalizeProductCategory('stationery', 'pen')).toBe('others');
+    expect(normalizeProductCategory('snacks', 'lotte-chocopie')).toBe('snacks');
+    expect(normalizeProductCategory('', 'lotte-chocopie')).toBe('desserts');
+
+    const clock = createClock();
+    const repo = createSeededRepository(new Date(clock.now()).toISOString());
+    const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+
+    await expect(
+      engine.createRetailerProduct('101', {
+        name: 'Legacy Drink',
+        category: 'drinks' as unknown as ProductCategory,
+        price_inr: 25,
+      })
+    ).rejects.toThrow(/snacks, others, desserts/i);
+
+    await expect(
+      engine.addProductForAudit({
+        name: 'Legacy Pen',
+        category: 'stationery' as unknown as ProductCategory,
+        uniform_price_inr: 15,
+      })
+    ).rejects.toThrow(/snacks, others, desserts/i);
+
+    const createdDessert = await engine.createRetailerProduct('101', {
+      name: 'Brownie Bite',
+      category: 'desserts',
+      price_inr: 35,
+      quantity: 3,
+    });
+    expect(createdDessert.product.category).toBe('desserts');
+
+    const updatedCat = await engine.auditProduct(createdDessert.product.id, {
+      category: 'others',
+    });
+    expect(updatedCat.category).toBe('others');
+  });
+
+  it('disables silent in-memory fallback when Supabase env vars are set or partial, and tracks last_login_at', async () => {
+    const origUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const origAnon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    const origService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const origRepo = globalThis.__hosteldropRepository;
+    const origEngine = globalThis.__hosteldropEngine;
+    const origSupa = globalThis.__hosteldropSupabaseService;
+
+    try {
+      // Partial configuration must throw instead of silently falling back to RAM
+      process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://live-ref.supabase.co';
+      delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      expect(() => assertValidSupabaseConfig()).toThrow(
+        /Incomplete Supabase configuration/i
+      );
+      expect(() => getEngine()).toThrow(/Incomplete Supabase configuration/i);
+
+      // Placeholder configuration must also throw
+      process.env.NEXT_PUBLIC_SUPABASE_URL =
+        'https://your-project-ref.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'your-supabase-service-role-key';
+      expect(() => getEngine()).toThrow(/Incomplete Supabase configuration/i);
+
+      // Full configuration selects SupabaseHostelDropService and clears cached RAM globals
+      process.env.NEXT_PUBLIC_SUPABASE_URL = 'https://live-ref.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'live-service-role-secret';
+      globalThis.__hosteldropSupabaseService = undefined;
+      expect(isUsingSupabaseBackend()).toBe(true);
+      const backend = getEngine();
+      expect(backend).toBeInstanceOf(SupabaseHostelDropService);
+      expect(globalThis.__hosteldropRepository).toBeUndefined();
+      expect(globalThis.__hosteldropEngine).toBeUndefined();
+    } finally {
+      if (origUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      else process.env.NEXT_PUBLIC_SUPABASE_URL = origUrl;
+      if (origAnon === undefined)
+        delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = origAnon;
+      if (origService === undefined)
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = origService;
+      globalThis.__hosteldropRepository = origRepo;
+      globalThis.__hosteldropEngine = origEngine;
+      globalThis.__hosteldropSupabaseService = origSupa;
+    }
+
+    // Verify last_login_at is recorded for both retailers and consumers
+    const clock = createClock();
+    const repo = createSeededRepository(new Date(clock.now()).toISOString());
+    const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+    clock.advanceMinutes(7);
+
+    const loggedRetailer = await engine.authenticateRetailer('101', '1111');
+    expect(loggedRetailer.last_login_at).toBe(
+      new Date(clock.now()).toISOString()
+    );
+
+    const loggedConsumer = await engine.registerBuyerWithPhone({
+      phone_number: '9123456789',
+      room_number: '515',
+    });
+    expect(loggedConsumer.last_login_at).toBe(
+      new Date(clock.now()).toISOString()
+    );
+
+    // Verify 0012 SQL migration adds last_login_at & 5-minute pending_acceptance window
+    const migration0001 = readFileSync(
+      resolve(process.cwd(), 'supabase/migrations/0001_hosteldrop_schema_and_rls.sql'),
+      'utf8'
+    );
+    expect(migration0001).toContain('last_login_at timestamptz NULL');
+
+    const migration0012 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0012_supabase_persistence_and_last_login.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0012).toContain('ADD COLUMN IF NOT EXISTS last_login_at');
+
+    const serviceSource = readFileSync(
+      resolve(process.cwd(), 'lib/supabase/service.ts'),
+      'utf8'
+    );
+    expect(serviceSource).toContain('PGRST204');
+    expect(serviceSource).toContain("isMissingColumnError(updErr, 'last_login_at')");
+    expect(migration0012).toContain("interval '5 minutes'");
+  });
+
+  it('never auto-seeds default products or dummy rooms on startup and performs real product delete', async () => {
+    const origUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const origAnon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    const origService = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    const origNodeEnv = process.env.NODE_ENV;
+    const origAllowMem = process.env.ALLOW_IN_MEMORY_FALLBACK;
+    const origRepo = globalThis.__hosteldropRepository;
+    const origEngine = globalThis.__hosteldropEngine;
+    const origSupa = globalThis.__hosteldropSupabaseService;
+
+    try {
+      delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      delete process.env.ALLOW_IN_MEMORY_FALLBACK;
+      globalThis.__hosteldropRepository = undefined;
+      globalThis.__hosteldropEngine = undefined;
+      globalThis.__hosteldropSupabaseService = undefined;
+
+      // In dev/prod runtime without Supabase credentials, refuse silent RAM fallback
+      (process.env as Record<string, string | undefined>).NODE_ENV = 'development';
+      expect(() => getEngine()).toThrow(/not configured in \.env\.local/i);
+
+      // Even when explicitly allowed in memory, startup repository is strictly empty (zero auto-seeded items/rooms)
+      process.env.ALLOW_IN_MEMORY_FALLBACK = 'true';
+      const emptyEngine = getEngine() as HostelDropEngine;
+      const summary = await emptyEngine.getPublicCatalogSummary();
+      expect(summary.products).toHaveLength(0);
+      expect(summary.online_sellers_count).toBe(0);
+    } finally {
+      if (origUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      else process.env.NEXT_PUBLIC_SUPABASE_URL = origUrl;
+      if (origAnon === undefined)
+        delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = origAnon;
+      if (origService === undefined)
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = origService;
+      if (origNodeEnv === undefined)
+        delete (process.env as Record<string, string | undefined>).NODE_ENV;
+      else (process.env as Record<string, string | undefined>).NODE_ENV = origNodeEnv;
+      if (origAllowMem === undefined)
+        delete process.env.ALLOW_IN_MEMORY_FALLBACK;
+      else process.env.ALLOW_IN_MEMORY_FALLBACK = origAllowMem;
+      globalThis.__hosteldropRepository = origRepo;
+      globalThis.__hosteldropEngine = origEngine;
+      globalThis.__hosteldropSupabaseService = origSupa;
+    }
+
+    // Hard delete removes unreferenced products; ordered products remain soft-deleted
+    const clock = createClock();
+    const repo = createSeededRepository(new Date(clock.now()).toISOString());
+    const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+
+    const added = await engine.addProductForAudit({
+      name: 'maggie',
+      category: 'snacks',
+      uniform_price_inr: 24,
+      is_active: true,
+    });
+    await engine.removeProductByAdmin('tedhe-medhe');
+    expect(await repo.getProductById('tedhe-medhe')).toBeNull();
+
+    await engine.updateRetailerStock('101', added.id, 3);
+    await engine.placeOrder({
+      device_id: 'dev-delete-check',
+      delivery_type: 'pickup',
+      items: [{ product_id: added.id, quantity: 1 }],
+    });
+    const softRemoved = await engine.removeProductByAdmin(added.id);
+    expect(softRemoved.is_removed).toBe(true);
+    expect(softRemoved.is_active).toBe(false);
+    const adminAfter = await engine.getAdminDashboardData();
+    expect(adminAfter.products.some((p) => p.id === added.id)).toBe(false);
+
+    const serviceSource = readFileSync(
+      resolve(process.cwd(), 'lib/supabase/service.ts'),
+      'utf8'
+    );
+    expect(serviceSource).toMatch(/\.from\('products'\)\s*\.delete\(\)/);
+    expect(serviceSource).not.toContain('createInitialSmsSenderNumbers');
+    expect(serviceSource).not.toContain("from('sms_sender_numbers')");
+    expect(serviceSource).not.toContain('admin_set_active_sms_sender');
+  });
+
+  it('uses Knock Knock copy instead of HostelDrop in Spin Wheel defaults and SMS/migration text', () => {
+    const constantsSource = readFileSync(
+      resolve(process.cwd(), 'lib/engine/constants.ts'),
+      'utf8'
+    );
+    expect(constantsSource).not.toContain('HostelDrop');
+    expect(constantsSource).toContain('Knock Knock');
+
+    const migration0013 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0013_fix_spin_and_request_permissions.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0013).toContain(
+      'Admin-fulfilled Knock Knock 20-order streak spin reward.'
     );
   });
 });

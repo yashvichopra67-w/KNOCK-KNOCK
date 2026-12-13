@@ -4,7 +4,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'maggi-2-min-masala',
     name: 'Maggi 2-Min Masala',
-    category: 'noodles',
+    category: 'snacks',
     uniform_price_inr: 25,
     image_url: '/products/maggi.png',
     icon_key: 'noodles',
@@ -34,7 +34,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'sting-energy-250ml',
     name: 'Sting Energy 250ml',
-    category: 'drinks',
+    category: 'others',
     uniform_price_inr: 20,
     image_url: '/products/sting.png',
     icon_key: 'energy-drink',
@@ -44,7 +44,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'coca-cola-250ml',
     name: 'Coca-Cola 250ml',
-    category: 'drinks',
+    category: 'others',
     uniform_price_inr: 20,
     image_url: '/products/coca-cola.png',
     icon_key: 'soda',
@@ -54,7 +54,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'lotte-chocopie',
     name: 'Lotte Chocopie',
-    category: 'snacks',
+    category: 'desserts',
     uniform_price_inr: 10,
     image_url: '/products/chocopie.png',
     icon_key: 'cake',
@@ -84,7 +84,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'cadbury-dairy-milk-10',
     name: 'Cadbury Dairy Milk ₹10',
-    category: 'snacks',
+    category: 'desserts',
     uniform_price_inr: 10,
     image_url: '/products/dairy-milk.png',
     icon_key: 'chocolate',
@@ -94,7 +94,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'oreo-biscuit-pack',
     name: 'Oreo Biscuit Pack',
-    category: 'snacks',
+    category: 'desserts',
     uniform_price_inr: 10,
     image_url: '/products/oreo.png',
     icon_key: 'biscuit',
@@ -104,7 +104,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'red-bull-250ml',
     name: 'Red Bull 250ml',
-    category: 'drinks',
+    category: 'others',
     uniform_price_inr: 125,
     image_url: '/products/red-bull.png',
     icon_key: 'energy-drink',
@@ -114,7 +114,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'blue-ball-pen',
     name: 'Blue Ball Pen',
-    category: 'stationery',
+    category: 'others',
     uniform_price_inr: 10,
     image_url: '/products/blue-pen.png',
     icon_key: 'pen',
@@ -124,7 +124,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'single-line-notebook',
     name: 'Single-Line Notebook',
-    category: 'stationery',
+    category: 'others',
     uniform_price_inr: 40,
     image_url: '/products/notebook.png',
     icon_key: 'notebook',
@@ -134,7 +134,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'amul-kool-milk',
     name: 'Amul Kool Flavoured Milk',
-    category: 'drinks',
+    category: 'others',
     uniform_price_inr: 25,
     image_url: '/products/amul-kool.png',
     icon_key: 'milk',
@@ -144,7 +144,7 @@ export const MASTER_CATALOG: readonly Product[] = [
   {
     id: 'paper-boat-juice',
     name: 'Paper Boat Juice',
-    category: 'drinks',
+    category: 'others',
     uniform_price_inr: 20,
     image_url: '/products/paper-boat.png',
     icon_key: 'juice',

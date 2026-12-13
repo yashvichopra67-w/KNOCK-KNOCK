@@ -188,6 +188,15 @@ export class InMemoryRepository implements EngineRepository {
     return clone(saved);
   }
 
+  async deleteProduct(productId: string): Promise<void> {
+    this.products.delete(productId);
+    for (const [key, entry] of this.stock.entries()) {
+      if (entry.product_id === productId) {
+        this.stock.delete(key);
+      }
+    }
+  }
+
   async listRetailers(): Promise<Retailer[]> {
     return Array.from(this.retailers.values()).map(clone);
   }
@@ -217,6 +226,16 @@ export class InMemoryRepository implements EngineRepository {
     const saved = clone(retailer);
     this.retailers.set(saved.room_number, saved);
     return clone(saved);
+  }
+
+  async touchRetailerLastLogin(
+    roomNumber: string,
+    nowIso: string
+  ): Promise<void> {
+    const current = await this.getRetailerByRoom(roomNumber);
+    if (!current) return;
+    current.last_login_at = nowIso;
+    this.retailers.set(current.room_number, current);
   }
 
   async reassignRetailerRoom(
@@ -306,6 +325,10 @@ export class InMemoryRepository implements EngineRepository {
     }
 
     return clone(updatedRetailer);
+  }
+
+  async listRetailerCredentials(): Promise<RetailerCredential[]> {
+    return Array.from(this.credentials.values()).map(clone);
   }
 
   async getRetailerCredential(
@@ -729,24 +752,36 @@ export class InMemoryRepository implements EngineRepository {
     roomNumber: string
   ): Promise<RetailerVerificationRequest | null> {
     const target = roomNumber.trim().toLowerCase();
-    for (const req of this.retailerVerificationRequests.values()) {
-      if (req.room_number.trim().toLowerCase() === target) {
-        return clone(req);
-      }
-    }
-    return null;
+    const matches = Array.from(this.retailerVerificationRequests.values())
+      .filter((req) => req.room_number.trim().toLowerCase() === target)
+      .sort((a, b) => {
+        const rank = (status: RetailerVerificationRequest['status']) =>
+          status === 'pending' ? 0 : status === 'approved' ? 1 : 2;
+        const diff = rank(a.status) - rank(b.status);
+        if (diff !== 0) return diff;
+        return (
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+        );
+      });
+    return matches[0] ? clone(matches[0]) : null;
   }
 
   async getRetailerVerificationRequestByPhone(
     phoneNumber: string
   ): Promise<RetailerVerificationRequest | null> {
     const target = phoneNumber.trim();
-    for (const req of this.retailerVerificationRequests.values()) {
-      if (req.phone_number.trim() === target) {
-        return clone(req);
-      }
-    }
-    return null;
+    const matches = Array.from(this.retailerVerificationRequests.values())
+      .filter((req) => req.phone_number.trim() === target)
+      .sort((a, b) => {
+        const rank = (status: RetailerVerificationRequest['status']) =>
+          status === 'pending' ? 0 : status === 'approved' ? 1 : 2;
+        const diff = rank(a.status) - rank(b.status);
+        if (diff !== 0) return diff;
+        return (
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+        );
+      });
+    return matches[0] ? clone(matches[0]) : null;
   }
 
   async upsertRetailerVerificationRequest(

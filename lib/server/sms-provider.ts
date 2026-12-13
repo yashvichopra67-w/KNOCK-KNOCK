@@ -28,7 +28,7 @@ export async function dispatchOtpSms(options: {
     process.env.TWILIO_FROM_NUMBER?.trim() ||
     '+15005550006';
   const roomTag = options.roomNumber ? ` for Room ${options.roomNumber}` : '';
-  const message = `Your HostelDrop OTP${roomTag} is ${options.otp}. Valid for 10 minutes.`;
+  const message = `Your Knock Knock OTP${roomTag} is ${options.otp}. Valid for 10 minutes.`;
 
   if (globalThis.__hosteldropSmsHook) {
     globalThis.__hosteldropSmsHook({
@@ -91,7 +91,7 @@ export async function dispatchOtpSms(options: {
 
   if (process.env.NODE_ENV !== 'production') {
     console.info(
-      `[HostelDrop SMS] From ${senderNumber} -> To ${options.to}${roomTag}: OTP ${options.otp}`
+      `[Knock Knock SMS] From ${senderNumber} -> To ${options.to}${roomTag}: OTP ${options.otp}`
     );
   }
 

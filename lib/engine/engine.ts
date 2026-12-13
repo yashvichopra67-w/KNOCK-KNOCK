@@ -11,6 +11,7 @@ import {
   OTP_EXPIRY_MS,
   OTP_MAX_ATTEMPTS,
   OTP_RESEND_COOLDOWN_MS,
+  PENDING_REQUEST_EXPIRY_MS,
   PICKUP_FEE_INR,
   RECENT_SELLER_ROOMS_LIMIT,
   RETAILER_FREEZE_DUES_THRESHOLD_INR,
@@ -25,8 +26,11 @@ import {
   STREAK_REWARD_THRESHOLD,
   STRIKE_WINDOW_MS,
   WEEKLY_KHATA_CYCLE_MS,
+  isValidProductCategory,
 } from './constants';
 import {
+  decryptAdminPinPreview,
+  encryptAdminPinPreview,
   generateId,
   generateOtpCode,
   hashPin,
@@ -39,6 +43,7 @@ import {
 import { EngineError } from './errors';
 import type { EngineRepository, EngineStore } from './repository';
 import type {
+  AdminAccountDirectoryEntry,
   AdminReassignRoomInput,
   AdminReassignRoomResult,
   BagLineInput,
@@ -159,6 +164,85 @@ export interface BuyerNotRespondingResult {
 export interface AdminRetailerSummary extends PublicRetailerView {
   refusals_last_24h: number;
   is_flagged_high_refusals: boolean;
+  pin_used?: string | null;
+}
+
+export function buildAdminAccountDirectory(params: {
+  retailers: AdminRetailerSummary[];
+  consumers: ConsumerDevice[];
+  nowMs?: number;
+}): AdminAccountDirectoryEntry[] {
+  const nowMs = params.nowMs ?? Date.now();
+  const entries: AdminAccountDirectoryEntry[] = [];
+
+  for (const r of params.retailers) {
+    const freezeReason = r.is_blocked
+      ? r.blocked_reason || 'Blocked by Admin'
+      : r.is_frozen
+        ? r.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR
+          ? `Frozen (Dues ≥ ₹${RETAILER_FREEZE_DUES_THRESHOLD_INR})`
+          : 'Weekly Khata Frozen'
+        : null;
+    entries.push({
+      id: r.room_number,
+      role: 'retailer',
+      room_number: r.room_number,
+      display_name: r.seller_name,
+      phone_number: r.phone_number ?? null,
+      phone_verified_at: r.phone_verified_at ?? null,
+      credit_balance_inr: r.credit_balance_inr,
+      unpaid_dues_inr: r.unpaid_dues_inr,
+      is_frozen: r.is_frozen,
+      is_blocked: Boolean(r.is_blocked),
+      freeze_reason: freezeReason,
+      streak_count: 0,
+      strikes_count: 0,
+      pin_used: r.pin_used ?? null,
+      pin_setup_required: Boolean(r.pin_setup_required),
+    });
+  }
+
+  for (const c of params.consumers) {
+    const strikeFrozen =
+      c.frozen_until !== null && new Date(c.frozen_until).getTime() > nowMs;
+    const freezeReason = c.is_blocked
+      ? c.blocked_reason || 'Blocked by Admin'
+      : strikeFrozen
+        ? 'Strike Frozen (24h)'
+        : null;
+    entries.push({
+      id: c.device_id,
+      role: 'consumer',
+      room_number: c.room_number ?? null,
+      display_name: c.display_name || 'Buyer Account',
+      phone_number: c.phone_number ?? null,
+      phone_verified_at: c.phone_verified_at ?? null,
+      credit_balance_inr: 0,
+      unpaid_dues_inr: 0,
+      is_frozen: strikeFrozen || Boolean(c.is_blocked),
+      is_blocked: Boolean(c.is_blocked),
+      freeze_reason: freezeReason,
+      streak_count: c.current_streak,
+      strikes_count: c.strikes_count,
+      pin_used: null,
+      pin_setup_required: false,
+    });
+  }
+
+  entries.sort((a, b) => {
+    const aHasRoom = Boolean(a.room_number);
+    const bHasRoom = Boolean(b.room_number);
+    if (aHasRoom && !bHasRoom) return -1;
+    if (!aHasRoom && bHasRoom) return 1;
+    if (a.room_number && b.room_number) {
+      const roomCmp = a.room_number.localeCompare(b.room_number);
+      if (roomCmp !== 0) return roomCmp;
+    }
+    if (a.role !== b.role) return a.role === 'retailer' ? -1 : 1;
+    return (a.phone_number ?? a.id).localeCompare(b.phone_number ?? b.id);
+  });
+
+  return entries;
 }
 
 export class HostelDropEngine {
@@ -565,6 +649,7 @@ export class HostelDropEngine {
           room_number: roomNumber ?? existingByPhone.room_number ?? null,
           display_name: displayName ?? existingByPhone.display_name ?? null,
           phone_verified_at: existingByPhone.phone_verified_at ?? nowIso,
+          last_login_at: nowIso,
         };
         return store.upsertConsumerDevice(updated);
       }
@@ -580,6 +665,7 @@ export class HostelDropEngine {
             room_number: roomNumber ?? existingByDevice.room_number ?? null,
             display_name: displayName ?? existingByDevice.display_name ?? null,
             phone_verified_at: nowIso,
+            last_login_at: nowIso,
           }
         : {
             device_id: targetId,
@@ -587,6 +673,7 @@ export class HostelDropEngine {
             display_name: displayName,
             phone_number: phoneNumber,
             phone_verified_at: nowIso,
+            last_login_at: nowIso,
             is_blocked: false,
             blocked_reason: null,
             current_streak: 0,
@@ -991,7 +1078,7 @@ export class HostelDropEngine {
 
     const chosenRetailer = routing.retailer;
     const nowIso = toIso(nowMs);
-    const expiresIso = toIso(nowMs + ORDER_EXPIRY_MS);
+    const expiresIso = toIso(nowMs + PENDING_REQUEST_EXPIRY_MS);
     const orderId = generateId('ord');
 
     const deliveryFeeInr =
@@ -2031,6 +2118,7 @@ export class HostelDropEngine {
         blocked_reason: null,
         closed_until: null,
         last_seen: nowIso,
+        last_login_at: nowIso,
         last_assigned_at: null,
         completed_orders_count: 0,
       };
@@ -2038,6 +2126,7 @@ export class HostelDropEngine {
       await store.setRetailerCredential({
         room_number: roomNumber,
         pin_hash: hashPin(pin || generateId('otp_only')),
+        pin_encrypted: pin ? encryptAdminPinPreview(pin) : null,
       });
 
       const products = await store.listProducts();
@@ -2093,6 +2182,7 @@ export class HostelDropEngine {
         phone_number: retailer.phone_number ?? phoneNumber,
         phone_verified_at: retailer.phone_verified_at ?? nowIso,
         last_seen: nowIso,
+        last_login_at: nowIso,
       });
       return toPublicRetailerView(updated, nowMs);
     });
@@ -2120,6 +2210,7 @@ export class HostelDropEngine {
       const updated = await store.upsertRetailer({
         ...retailer,
         last_seen: nowIso,
+        last_login_at: nowIso,
       });
       return toPublicRetailerView(updated, nowMs);
     });
@@ -2157,9 +2248,21 @@ export class HostelDropEngine {
         );
       }
 
+      const encryptedPreview = encryptAdminPinPreview(pin);
+      if (
+        encryptedPreview &&
+        decryptAdminPinPreview(cred.pin_encrypted) !== pin
+      ) {
+        await store.setRetailerCredential({
+          ...cred,
+          pin_encrypted: encryptedPreview,
+        });
+      }
+
       const updated = await store.upsertRetailer({
         ...retailer,
         last_seen: nowIso,
+        last_login_at: nowIso,
       });
       return toPublicRetailerView(updated, nowMs);
     });
@@ -2332,6 +2435,7 @@ export class HostelDropEngine {
     removed_id: string;
     room_number: string;
   }> {
+    const nowIso = toIso(this.nowMs());
     return this.repository.runInTransaction(async (store) => {
       const req = await store.getRetailerVerificationRequestById(requestId);
       if (!req) {
@@ -2340,7 +2444,17 @@ export class HostelDropEngine {
           'Retailer verification request not found.'
         );
       }
-      await store.deleteRetailerVerificationRequest(requestId);
+      if (req.status === 'approved') {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Approved retailer request cannot be rejected.'
+        );
+      }
+      await store.upsertRetailerVerificationRequest({
+        ...req,
+        status: 'declined',
+        reviewed_at: nowIso,
+      });
       return {
         removed_id: req.id,
         room_number: req.room_number,
@@ -2390,6 +2504,7 @@ export class HostelDropEngine {
       await store.setRetailerCredential({
         room_number: retailer.room_number,
         pin_hash: hashPin(pin),
+        pin_encrypted: encryptAdminPinPreview(pin),
       });
 
       const updated = await store.upsertRetailer({
@@ -2397,6 +2512,7 @@ export class HostelDropEngine {
         upi_id: upiId,
         pin_setup_required: false,
         last_seen: nowIso,
+        last_login_at: nowIso,
       });
       return toPublicRetailerView(updated, nowMs);
     });
@@ -2430,6 +2546,20 @@ export class HostelDropEngine {
       upi_id?: string;
     }
   ): Promise<PublicRetailerView> {
+    if (patch.seller_name !== undefined && !patch.seller_name.trim()) {
+      throw new EngineError('INVALID_INPUT', 'Seller name cannot be empty.');
+    }
+    if (
+      patch.upi_id !== undefined &&
+      patch.upi_id.trim().length > 0 &&
+      !patch.upi_id.trim().includes('@')
+    ) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'A valid UPI ID (e.g. name@upi) is required.'
+      );
+    }
+
     const nowMs = this.nowMs();
     const nowIso = toIso(nowMs);
     return this.repository.runInTransaction(async (store) => {
@@ -2510,6 +2640,12 @@ export class HostelDropEngine {
     const cleanName = input.name.trim();
     if (!cleanName) {
       throw new EngineError('INVALID_INPUT', 'Product name is required.');
+    }
+    if (!isValidProductCategory(input.category)) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Category must be one of: snacks, others, desserts.'
+      );
     }
     if (!Number.isFinite(input.price_inr) || input.price_inr <= 0) {
       throw new EngineError(
@@ -2745,6 +2881,7 @@ export class HostelDropEngine {
     retailers: AdminRetailerSummary[];
     retailer_requests: RetailerVerificationRequest[];
     consumers: ConsumerDevice[];
+    account_directory: AdminAccountDirectoryEntry[];
     flagged_orders: SellerOrderView[];
     recent_orders: SellerOrderView[];
     refusal_logs: SellerRefusalLog[];
@@ -2760,6 +2897,7 @@ export class HostelDropEngine {
 
       const [
         retailers,
+        credentials,
         consumers,
         orders,
         refusalLogs,
@@ -2771,6 +2909,7 @@ export class HostelDropEngine {
         retailerRequests,
       ] = await Promise.all([
         store.listRetailers(),
+        store.listRetailerCredentials(),
         store.listConsumerDevices(),
         store.listOrders(),
         store.listSellerRefusalLogs(),
@@ -2781,6 +2920,14 @@ export class HostelDropEngine {
         store.listSpinRewardClaims(),
         store.listRetailerVerificationRequests(),
       ]);
+
+      const pinByRoom = new Map<string, string | null>();
+      for (const cred of credentials) {
+        pinByRoom.set(
+          cred.room_number,
+          decryptAdminPinPreview(cred.pin_encrypted)
+        );
+      }
 
       const sortedRequests = [...retailerRequests].sort((a, b) => {
         if (a.status === 'pending' && b.status !== 'pending') return -1;
@@ -2808,6 +2955,9 @@ export class HostelDropEngine {
             ...toPublicRetailerView(r, nowMs),
             refusals_last_24h: count,
             is_flagged_high_refusals: count >= SELLER_REFUSAL_FLAG_THRESHOLD,
+            pin_used: r.pin_setup_required
+              ? null
+              : (pinByRoom.get(r.room_number) ?? null),
           };
         });
 
@@ -2822,14 +2972,21 @@ export class HostelDropEngine {
         });
       }
 
+      const sortedConsumers = [...consumers].sort((a, b) =>
+        (a.phone_number ?? a.device_id).localeCompare(
+          b.phone_number ?? b.device_id
+        )
+      );
+
       return {
         retailers: adminRetailers,
         retailer_requests: sortedRequests,
-        consumers: consumers.sort((a, b) =>
-          (a.phone_number ?? a.device_id).localeCompare(
-            b.phone_number ?? b.device_id
-          )
-        ),
+        consumers: sortedConsumers,
+        account_directory: buildAdminAccountDirectory({
+          retailers: adminRetailers,
+          consumers: sortedConsumers,
+          nowMs,
+        }),
         flagged_orders: orderViews.filter((v) => v.order.is_flagged),
         recent_orders: orderViews,
         refusal_logs: refusalLogs,
@@ -2838,6 +2995,288 @@ export class HostelDropEngine {
         sms_sender_numbers: smsSenderNumbers,
         spin_settings: spinSettings,
         spin_claims: spinClaims,
+      };
+    });
+  }
+
+  async adminUpdateRetailer(
+    roomNumber: string,
+    patch: {
+      seller_name?: string;
+      upi_id?: string;
+      is_open?: boolean;
+      offers_delivery?: boolean;
+    }
+  ): Promise<PublicRetailerView> {
+    if (patch.seller_name !== undefined && !patch.seller_name.trim()) {
+      throw new EngineError('INVALID_INPUT', 'Seller name cannot be empty.');
+    }
+    if (
+      patch.upi_id !== undefined &&
+      patch.upi_id.trim().length > 0 &&
+      !patch.upi_id.trim().includes('@')
+    ) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'A valid UPI ID (e.g. name@upi) is required.'
+      );
+    }
+
+    const nowMs = this.nowMs();
+    return this.repository.runInTransaction(async (store) => {
+      const retailer = await store.getRetailerByRoom(roomNumber);
+      if (!retailer) {
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Retailer room ${roomNumber} not found.`
+        );
+      }
+      if (patch.is_open === true && retailer.is_blocked) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Unblock the retailer before opening their store.'
+        );
+      }
+      const updated = await store.upsertRetailer({
+        ...retailer,
+        seller_name: patch.seller_name?.trim() || retailer.seller_name,
+        upi_id:
+          patch.upi_id !== undefined ? patch.upi_id.trim() : retailer.upi_id,
+        is_open: patch.is_open ?? retailer.is_open,
+        offers_delivery: patch.offers_delivery ?? retailer.offers_delivery,
+      });
+      return toPublicRetailerView(updated, nowMs);
+    });
+  }
+
+  async adminSaveAccount(input: {
+    target_type: 'retailer' | 'consumer';
+    target_id: string;
+    new_room_number?: string;
+    phone_number?: string | null;
+    credit_balance_inr?: number;
+    unpaid_dues_inr?: number;
+    pin?: string;
+    release_conflicting_consumer?: boolean;
+  }): Promise<{
+    target_type: 'retailer' | 'consumer';
+    retailer?: AdminRetailerSummary;
+    consumer?: ConsumerDevice;
+  }> {
+    const targetId = input.target_id.trim();
+    if (!targetId) {
+      throw new EngineError('INVALID_INPUT', 'target_id is required.');
+    }
+    const cleanPin = input.pin !== undefined ? input.pin.trim() : undefined;
+    if (cleanPin !== undefined && cleanPin.length > 0 && !/^\d{4}$/.test(cleanPin)) {
+      throw new EngineError('INVALID_INPUT', 'PIN must be exactly 4 digits.');
+    }
+
+    const normalizedPhone =
+      input.phone_number === undefined
+        ? undefined
+        : input.phone_number === null || input.phone_number.trim() === ''
+          ? null
+          : normalizePhoneNumber(input.phone_number);
+
+    if (input.target_type === 'retailer') {
+      if (
+        input.credit_balance_inr !== undefined &&
+        (!Number.isFinite(input.credit_balance_inr) ||
+          input.credit_balance_inr < 0)
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Credit balance must be 0 or greater.'
+        );
+      }
+      if (
+        input.unpaid_dues_inr !== undefined &&
+        (!Number.isFinite(input.unpaid_dues_inr) || input.unpaid_dues_inr < 0)
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Unpaid dues must be 0 or greater.'
+        );
+      }
+
+      let activeRoom = targetId;
+      const requestedNewRoom =
+        input.new_room_number !== undefined && input.new_room_number.trim()
+          ? normalizeRoomNumber(input.new_room_number)
+          : null;
+
+      const existingPre = await this.repository.runInTransaction((store) =>
+        store.getRetailerByRoom(activeRoom)
+      );
+      if (!existingPre) {
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Retailer room ${activeRoom} not found.`
+        );
+      }
+      activeRoom = existingPre.room_number;
+
+      if (requestedNewRoom && requestedNewRoom !== activeRoom) {
+        const reassigned = await this.adminReassignRoom({
+          target_type: 'retailer',
+          target_id: activeRoom,
+          new_room_number: requestedNewRoom,
+          release_conflicting_consumer: input.release_conflicting_consumer,
+        });
+        activeRoom = reassigned.new_room_number;
+      }
+
+      const nowMs = this.nowMs();
+      const nowIso = toIso(nowMs);
+      return this.repository.runInTransaction(async (store) => {
+        const retailer = await store.getRetailerByRoom(activeRoom);
+        if (!retailer) {
+          throw new EngineError(
+            'RETAILER_NOT_FOUND',
+            `Retailer room ${activeRoom} not found.`
+          );
+        }
+
+        if (normalizedPhone) {
+          const existingPhoneOwner = await store.getRetailerByPhone(normalizedPhone);
+          if (
+            existingPhoneOwner &&
+            existingPhoneOwner.room_number !== retailer.room_number
+          ) {
+            throw new EngineError(
+              'INVALID_INPUT',
+              `Phone number ${normalizedPhone} is already registered to Room ${existingPhoneOwner.room_number}.`
+            );
+          }
+        }
+
+        const nextCredit =
+          input.credit_balance_inr !== undefined
+            ? Math.round(input.credit_balance_inr)
+            : retailer.credit_balance_inr;
+        const nextDues =
+          input.unpaid_dues_inr !== undefined
+            ? Math.round(input.unpaid_dues_inr)
+            : retailer.unpaid_dues_inr;
+        const nextPhone =
+          normalizedPhone !== undefined
+            ? normalizedPhone
+            : retailer.phone_number ?? null;
+
+        let nextPinSetupRequired = Boolean(retailer.pin_setup_required);
+        if (cleanPin && /^\d{4}$/.test(cleanPin)) {
+          await store.setRetailerCredential({
+            room_number: retailer.room_number,
+            pin_hash: hashPin(cleanPin),
+            pin_encrypted: encryptAdminPinPreview(cleanPin),
+          });
+          nextPinSetupRequired = false;
+        }
+
+        const updated = await store.upsertRetailer({
+          ...retailer,
+          phone_number: nextPhone,
+          phone_verified_at:
+            normalizedPhone === undefined
+              ? retailer.phone_verified_at ?? null
+              : nextPhone
+                ? retailer.phone_verified_at ?? nowIso
+                : null,
+          credit_balance_inr: nextCredit,
+          unpaid_dues_inr: nextDues,
+          billing_cycle_started_at:
+            nextDues === 0 && retailer.unpaid_dues_inr > 0
+              ? nowIso
+              : retailer.billing_cycle_started_at,
+          pin_setup_required: nextPinSetupRequired,
+        });
+
+        const cred = await store.getRetailerCredential(updated.room_number);
+        const refusalLogs = await store.listSellerRefusalLogs();
+        const count24h = refusalLogs.filter(
+          (l) =>
+            l.retailer_room === updated.room_number &&
+            nowMs - toMs(l.created_at) <= SELLER_REFUSAL_FLAG_WINDOW_MS
+        ).length;
+
+        return {
+          target_type: 'retailer',
+          retailer: {
+            ...toPublicRetailerView(updated, nowMs),
+            refusals_last_24h: count24h,
+            is_flagged_high_refusals:
+              count24h >= SELLER_REFUSAL_FLAG_THRESHOLD,
+            pin_used: updated.pin_setup_required
+              ? null
+              : decryptAdminPinPreview(cred?.pin_encrypted),
+          },
+        };
+      });
+    }
+
+    const consumerPre = await this.repository.runInTransaction((store) =>
+      store.getConsumerDevice(targetId)
+    );
+    if (!consumerPre) {
+      throw new EngineError('INVALID_INPUT', `Consumer '${targetId}' not found.`);
+    }
+
+    if (input.new_room_number !== undefined) {
+      const trimmedRoom = input.new_room_number.trim();
+      if (!trimmedRoom && consumerPre.room_number) {
+        await this.adminReleaseConsumerRoom(targetId);
+      } else if (trimmedRoom) {
+        const nextNormRoom = normalizeRoomNumber(trimmedRoom);
+        if (nextNormRoom !== consumerPre.room_number) {
+          await this.adminReassignRoom({
+            target_type: 'consumer',
+            target_id: targetId,
+            new_room_number: nextNormRoom,
+            release_conflicting_consumer: input.release_conflicting_consumer,
+          });
+        }
+      }
+    }
+
+    const nowIso = toIso(this.nowMs());
+    return this.repository.runInTransaction(async (store) => {
+      const consumer = await store.getConsumerDevice(targetId);
+      if (!consumer) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Consumer '${targetId}' not found.`
+        );
+      }
+      if (normalizedPhone) {
+        const existingPhoneConsumer = await store.getConsumerByPhone(normalizedPhone);
+        if (
+          existingPhoneConsumer &&
+          existingPhoneConsumer.device_id !== consumer.device_id
+        ) {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Phone number ${normalizedPhone} is already linked to another buyer device.`
+          );
+        }
+      }
+      const nextPhone =
+        normalizedPhone !== undefined
+          ? normalizedPhone
+          : consumer.phone_number ?? null;
+      const updated = await store.upsertConsumerDevice({
+        ...consumer,
+        phone_number: nextPhone,
+        phone_verified_at:
+          normalizedPhone === undefined
+            ? consumer.phone_verified_at ?? null
+            : nextPhone
+              ? consumer.phone_verified_at ?? nowIso
+              : null,
+      });
+      return {
+        target_type: 'consumer',
+        consumer: updated,
       };
     });
   }
@@ -3109,6 +3548,12 @@ export class HostelDropEngine {
     if (!cleanName) {
       throw new EngineError('INVALID_INPUT', 'Product name is required.');
     }
+    if (!isValidProductCategory(input.category)) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Category must be one of: snacks, others, desserts.'
+      );
+    }
     if (!Number.isFinite(input.uniform_price_inr) || input.uniform_price_inr <= 0) {
       throw new EngineError(
         'INVALID_INPUT',
@@ -3144,6 +3589,7 @@ export class HostelDropEngine {
       is_active?: boolean;
       needs_admin_audit?: boolean;
       uniform_price_inr?: number;
+      category?: ProductCategory;
       name?: string;
       image_url?: string;
       is_removed?: boolean;
@@ -3153,6 +3599,21 @@ export class HostelDropEngine {
       const existing = await store.getProductById(productId);
       if (!existing) {
         throw new EngineError('PRODUCT_NOT_FOUND', 'Product not found.');
+      }
+      if (
+        patch.category !== undefined &&
+        !isValidProductCategory(patch.category)
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Category must be one of: snacks, others, desserts.'
+        );
+      }
+      if (patch.name !== undefined && !patch.name.trim()) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Product name cannot be empty.'
+        );
       }
       if (
         patch.uniform_price_inr !== undefined &&
@@ -3169,6 +3630,7 @@ export class HostelDropEngine {
         needs_admin_audit:
           patch.needs_admin_audit ?? existing.needs_admin_audit,
         is_removed: patch.is_removed ?? existing.is_removed ?? false,
+        category: patch.category ?? existing.category,
         uniform_price_inr:
           patch.uniform_price_inr !== undefined
             ? Math.round(patch.uniform_price_inr)
@@ -3180,9 +3642,33 @@ export class HostelDropEngine {
   }
 
   async removeProductByAdmin(productId: string): Promise<Product> {
-    return this.auditProduct(productId, {
-      is_active: false,
-      is_removed: true,
+    return this.repository.runInTransaction(async (store) => {
+      const existing = await store.getProductById(productId);
+      if (!existing) {
+        throw new EngineError('PRODUCT_NOT_FOUND', 'Product not found.');
+      }
+      const orders = await store.listOrders();
+      let hasHistoricalOrder = false;
+      for (const order of orders) {
+        const items = await store.getOrderItems(order.id);
+        if (items.some((i) => i.product_id === productId)) {
+          hasHistoricalOrder = true;
+          break;
+        }
+      }
+      if (hasHistoricalOrder) {
+        return store.upsertProduct({
+          ...existing,
+          is_active: false,
+          is_removed: true,
+        });
+      }
+      await store.deleteProduct(productId);
+      return {
+        ...existing,
+        is_active: false,
+        is_removed: true,
+      };
     });
   }
 }

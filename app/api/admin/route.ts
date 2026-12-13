@@ -52,6 +52,26 @@ export async function POST(req: NextRequest) {
     const engine = getEngine();
 
     switch (body.action) {
+      case 'update_retailer': {
+        const retailer = await engine.adminUpdateRetailer(
+          String(body.room_number ?? ''),
+          {
+            seller_name:
+              typeof body.seller_name === 'string'
+                ? body.seller_name
+                : undefined,
+            upi_id:
+              typeof body.upi_id === 'string' ? body.upi_id : undefined,
+            is_open:
+              typeof body.is_open === 'boolean' ? body.is_open : undefined,
+            offers_delivery:
+              typeof body.offers_delivery === 'boolean'
+                ? body.offers_delivery
+                : undefined,
+          }
+        );
+        return NextResponse.json({ retailer });
+      }
       case 'settle_dues': {
         const retailer = await engine.settleRetailerDues(
           body.room_number,
@@ -78,6 +98,7 @@ export async function POST(req: NextRequest) {
             body.uniform_price_inr !== undefined
               ? Number(body.uniform_price_inr)
               : undefined,
+          category: body.category,
           name: body.name,
           image_url: body.image_url,
         });
@@ -158,6 +179,50 @@ export async function POST(req: NextRequest) {
           String(body.device_id ?? '')
         );
         return NextResponse.json({ consumer });
+      }
+      case 'admin_save_account': {
+        const targetType =
+          body.target_type === 'retailer'
+            ? 'retailer'
+            : body.target_type === 'consumer'
+              ? 'consumer'
+              : null;
+        if (!targetType) {
+          return NextResponse.json(
+            {
+              error: 'target_type must be retailer or consumer.',
+              code: 'INVALID_INPUT',
+            },
+            { status: 400 }
+          );
+        }
+        const saved = await engine.adminSaveAccount({
+          target_type: targetType,
+          target_id: String(body.target_id ?? ''),
+          new_room_number:
+            typeof body.new_room_number === 'string'
+              ? body.new_room_number
+              : undefined,
+          phone_number:
+            body.phone_number === null
+              ? null
+              : typeof body.phone_number === 'string'
+                ? body.phone_number
+                : undefined,
+          credit_balance_inr:
+            body.credit_balance_inr !== undefined
+              ? Number(body.credit_balance_inr)
+              : undefined,
+          unpaid_dues_inr:
+            body.unpaid_dues_inr !== undefined
+              ? Number(body.unpaid_dues_inr)
+              : undefined,
+          pin: typeof body.pin === 'string' ? body.pin : undefined,
+          release_conflicting_consumer: Boolean(
+            body.release_conflicting_consumer
+          ),
+        });
+        return NextResponse.json(saved);
       }
       case 'approve_retailer_request': {
         const result = await engine.approveRetailerVerificationRequest(

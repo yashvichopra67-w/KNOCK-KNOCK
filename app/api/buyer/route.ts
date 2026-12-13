@@ -28,15 +28,18 @@ export async function GET(req: NextRequest) {
     const isVerified = Boolean(
       authBuyer || (data.consumer?.phone_number && data.consumer?.phone_verified_at)
     );
-    return NextResponse.json({
-      ...data,
-      active_order: sanitizeBuyerOrderViewForClient(data.active_order),
-      recent_orders: data.recent_orders
-        .map((v) => sanitizeBuyerOrderViewForClient(v))
-        .filter((v): v is NonNullable<typeof v> => v !== null),
-      authenticated: isVerified,
-      server_time: new Date().toISOString(),
-    });
+    return NextResponse.json(
+      {
+        ...data,
+        active_order: sanitizeBuyerOrderViewForClient(data.active_order),
+        recent_orders: data.recent_orders
+          .map((v) => sanitizeBuyerOrderViewForClient(v))
+          .filter((v): v is NonNullable<typeof v> => v !== null),
+        authenticated: isVerified,
+        server_time: new Date().toISOString(),
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (err) {
     return jsonError(err);
   }

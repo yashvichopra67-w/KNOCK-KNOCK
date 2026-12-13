@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS public.retailers (
   credit_balance_inr integer NOT NULL DEFAULT 0 CHECK (credit_balance_inr >= 0),
   closed_until timestamptz NULL,
   last_seen timestamptz NOT NULL DEFAULT now(),
+  last_login_at timestamptz NULL,
   last_assigned_at timestamptz NULL,
   completed_orders_count integer NOT NULL DEFAULT 0 CHECK (completed_orders_count >= 0)
 );

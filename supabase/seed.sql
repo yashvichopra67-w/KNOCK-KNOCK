@@ -4,21 +4,21 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 
 INSERT INTO public.products (id, name, category, uniform_price_inr, image_url, icon_key, is_active, needs_admin_audit)
 VALUES
-  ('maggi-2-min-masala', 'Maggi 2-Min Masala', 'noodles', 25, '/products/maggi.png', 'noodles', true, false),
+  ('maggi-2-min-masala', 'Maggi 2-Min Masala', 'snacks', 25, '/products/maggi.png', 'noodles', true, false),
   ('lays-classic-salted', 'Lays Classic Salted', 'snacks', 20, '/products/lays-classic.png', 'chips', true, false),
   ('lays-cream-and-onion', 'Lays American Style Cream & Onion', 'snacks', 20, '/products/lays-cream-onion.png', 'chips', true, false),
-  ('sting-energy-250ml', 'Sting Energy 250ml', 'drinks', 20, '/products/sting.png', 'energy-drink', true, false),
-  ('coca-cola-250ml', 'Coca-Cola 250ml', 'drinks', 20, '/products/coca-cola.png', 'soda', true, false),
-  ('lotte-chocopie', 'Lotte Chocopie', 'snacks', 10, '/products/chocopie.png', 'cake', true, false),
+  ('sting-energy-250ml', 'Sting Energy 250ml', 'others', 20, '/products/sting.png', 'energy-drink', true, false),
+  ('coca-cola-250ml', 'Coca-Cola 250ml', 'others', 20, '/products/coca-cola.png', 'soda', true, false),
+  ('lotte-chocopie', 'Lotte Chocopie', 'desserts', 10, '/products/chocopie.png', 'cake', true, false),
   ('tedhe-medhe', 'Tedhe Medhe', 'snacks', 10, '/products/tedhe-medhe.png', 'snacks', true, false),
   ('kurkure-masala-munch', 'Kurkure Masala Munch', 'snacks', 20, '/products/kurkure.png', 'snacks', true, false),
-  ('cadbury-dairy-milk-10', 'Cadbury Dairy Milk ₹10', 'snacks', 10, '/products/dairy-milk.png', 'chocolate', true, false),
-  ('oreo-biscuit-pack', 'Oreo Biscuit Pack', 'snacks', 10, '/products/oreo.png', 'biscuit', true, false),
-  ('red-bull-250ml', 'Red Bull 250ml', 'drinks', 125, '/products/red-bull.png', 'energy-drink', true, false),
-  ('blue-ball-pen', 'Blue Ball Pen', 'stationery', 10, '/products/blue-pen.png', 'pen', true, false),
-  ('single-line-notebook', 'Single-Line Notebook', 'stationery', 40, '/products/notebook.png', 'notebook', true, false),
-  ('amul-kool-milk', 'Amul Kool Flavoured Milk', 'drinks', 25, '/products/amul-kool.png', 'milk', true, false),
-  ('paper-boat-juice', 'Paper Boat Juice', 'drinks', 20, '/products/paper-boat.png', 'juice', true, false)
+  ('cadbury-dairy-milk-10', 'Cadbury Dairy Milk ₹10', 'desserts', 10, '/products/dairy-milk.png', 'chocolate', true, false),
+  ('oreo-biscuit-pack', 'Oreo Biscuit Pack', 'desserts', 10, '/products/oreo.png', 'biscuit', true, false),
+  ('red-bull-250ml', 'Red Bull 250ml', 'others', 125, '/products/red-bull.png', 'energy-drink', true, false),
+  ('blue-ball-pen', 'Blue Ball Pen', 'others', 10, '/products/blue-pen.png', 'pen', true, false),
+  ('single-line-notebook', 'Single-Line Notebook', 'others', 40, '/products/notebook.png', 'notebook', true, false),
+  ('amul-kool-milk', 'Amul Kool Flavoured Milk', 'others', 25, '/products/amul-kool.png', 'milk', true, false),
+  ('paper-boat-juice', 'Paper Boat Juice', 'others', 20, '/products/paper-boat.png', 'juice', true, false)
 ON CONFLICT (id) DO UPDATE SET
   name = EXCLUDED.name,
   category = EXCLUDED.category,

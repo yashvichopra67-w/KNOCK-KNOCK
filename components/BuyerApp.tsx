@@ -34,10 +34,9 @@ const ROOM_STORAGE_KEY = 'hosteldrop_saved_room';
 
 const CATEGORIES: Array<{ id: 'all' | ProductCategory; label: string }> = [
   { id: 'all', label: 'All' },
-  { id: 'noodles', label: 'Noodles' },
   { id: 'snacks', label: 'Snacks' },
-  { id: 'drinks', label: 'Drinks' },
-  { id: 'stationery', label: 'Stationery' },
+  { id: 'others', label: 'Others' },
+  { id: 'desserts', label: 'Desserts' },
 ];
 
 function getOrCreateLocalDeviceId(): string {
@@ -106,6 +105,7 @@ export function BuyerApp() {
   const candidateTokenRef = useRef<string | null>(null);
   const bundleReqSeqRef = useRef(0);
   const autoOpenedWhatsAppIdsRef = useRef<Set<string>>(new Set());
+  const expiredPendingRefreshIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     candidateTokenRef.current = candidateToken;
@@ -151,6 +151,11 @@ export function BuyerApp() {
           ? catJson.delivery_sellers_count
           : 0
       );
+    } else {
+      const catErr = await catRes.json().catch(() => ({}));
+      if (catErr?.error) {
+        setBanner({ type: 'error', text: String(catErr.error) });
+      }
     }
     if (buyerRes.ok) {
       const buyerJson = await buyerRes.json();
@@ -511,6 +516,7 @@ export function BuyerApp() {
         });
       } else if (action === 'cancel') {
         const wasPending = activeOrder.order.status === 'pending_acceptance';
+        setActiveOrder(null);
         setBanner({
           type: 'info',
           text: wasPending
@@ -609,6 +615,31 @@ export function BuyerApp() {
     isOrderActiveConfirmed && elapsedMs >= BUYER_RECEIVED_FALLBACK_MS;
   const canReportNotResponding =
     isOrderActiveConfirmed && elapsedMs >= BUYER_NOT_RESPONDING_FALLBACK_MS;
+
+  useEffect(() => {
+    if (
+      !deviceId ||
+      !activeOrder ||
+      !isPendingAcceptance ||
+      effectiveNowMs <= 0
+    ) {
+      return;
+    }
+    if (
+      expiresInSec <= 0 &&
+      expiredPendingRefreshIdRef.current !== activeOrder.order.id
+    ) {
+      expiredPendingRefreshIdRef.current = activeOrder.order.id;
+      void refreshData(deviceId);
+    }
+  }, [
+    deviceId,
+    activeOrder,
+    isPendingAcceptance,
+    effectiveNowMs,
+    expiresInSec,
+    refreshData,
+  ]);
 
   const noSellersOnline = loaded && onlineSellersCount === 0;
   const sameSellerItems = sameSellerBundle?.same_seller_items ?? [];
@@ -1131,13 +1162,27 @@ export function BuyerApp() {
         {/* Search & Category Row */}
         <section className="space-y-2.5">
           <div className="relative">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 20 20"
+              fill="none"
+              className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500 dark:text-slate-400"
+            >
+              <path
+                d="M9 15a6 6 0 1 0 0-12 6 6 0 0 0 0 12Zm4.5-1.5L17 17"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search Maggi, Lays, Sting, Pen..."
+              placeholder="Search Maggi, Lays, Chocopie, Drinks..."
               aria-label="Search catalog products"
-              className="w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)] px-3.5 py-2.5 pr-9 text-sm font-medium text-[var(--hd-text)] placeholder:text-[var(--hd-text-secondary)] outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+              className="w-full rounded-xl border-2 border-slate-400/80 bg-white py-2.5 pl-10 pr-9 text-sm font-medium text-[var(--hd-text)] shadow-sm ring-1 ring-slate-900/5 outline-none transition placeholder:text-slate-500 focus:border-[#0C831F] focus:ring-2 focus:ring-[#0C831F]/25 dark:border-slate-500/85 dark:bg-[#17233C] dark:ring-white/10 dark:placeholder:text-slate-400 dark:focus:border-[#06B6D4] dark:focus:ring-[#06B6D4]/25"
             />
             {searchQuery && (
               <button
@@ -1456,9 +1501,21 @@ export function BuyerApp() {
                     </p>
                   </div>
                 ) : (
-                  <span className="rounded-xl bg-amber-100 px-2.5 py-1 text-[11px] font-extrabold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
-                    Pending
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded-xl bg-amber-100 px-2.5 py-1 text-[11px] font-extrabold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                      Pending
+                    </span>
+                    {!stripExpanded && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleOrderAction('cancel')}
+                        className="rounded-lg border border-red-400/60 bg-[var(--hd-danger-soft)] px-2 py-1 text-[11px] font-bold text-red-700 dark:text-red-300"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                 )}
                 <button
                   type="button"
@@ -1474,8 +1531,8 @@ export function BuyerApp() {
               <div className="mt-2.5 space-y-2.5">
                 {isPendingAcceptance ? (
                   <div className="rounded-xl border border-amber-400/50 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
-                    Waiting for an eligible seller to accept your request (Total
-                    ₹{activeOrder.order.total_payable_inr}).{' '}
+                    Waiting up to 5 minutes for an eligible seller to accept
+                    your request (Total ₹{activeOrder.order.total_payable_inr}).{' '}
                     {activeOrder.order.delivery_type === 'delivery'
                       ? 'Seller phone number'
                       : 'Seller room'}

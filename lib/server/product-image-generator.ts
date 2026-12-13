@@ -35,10 +35,9 @@ const CATEGORY_DEFAULT_PALETTE: Record<
   ProductCategory,
   { bgStart: string; bgEnd: string; accent: string }
 > = {
-  noodles: { bgStart: '#FDE68A', bgEnd: '#F59E0B', accent: '#B45309' },
   snacks: { bgStart: '#FED7AA', bgEnd: '#FB923C', accent: '#9A3412' },
-  drinks: { bgStart: '#A5F3FC', bgEnd: '#06B6D4', accent: '#0E7490' },
-  stationery: { bgStart: '#C7D2FE', bgEnd: '#6366F1', accent: '#3730A3' },
+  others: { bgStart: '#A5F3FC', bgEnd: '#06B6D4', accent: '#0E7490' },
+  desserts: { bgStart: '#FBCFE8', bgEnd: '#EC4899', accent: '#9D174D' },
 };
 
 function resolvePalette(

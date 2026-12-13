@@ -9,14 +9,6 @@ export interface ProductVisual {
 }
 
 const CATEGORY_VISUALS: Record<ProductCategory, ProductVisual> = {
-  noodles: {
-    emoji: '🍜',
-    label: 'Noodles',
-    tileBgLight: 'bg-amber-50 border-amber-200/80',
-    tileBgDark: 'dark:bg-amber-500/10 dark:border-amber-500/25',
-    pillClass:
-      'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-300',
-  },
   snacks: {
     emoji: '🥨',
     label: 'Snacks',
@@ -25,21 +17,21 @@ const CATEGORY_VISUALS: Record<ProductCategory, ProductVisual> = {
     pillClass:
       'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-300',
   },
-  drinks: {
-    emoji: '🥤',
-    label: 'Drinks',
+  others: {
+    emoji: '🧃',
+    label: 'Others',
     tileBgLight: 'bg-cyan-50 border-cyan-200/80',
     tileBgDark: 'dark:bg-cyan-500/10 dark:border-cyan-500/25',
     pillClass:
       'bg-cyan-100 text-cyan-900 dark:bg-cyan-500/20 dark:text-cyan-300',
   },
-  stationery: {
-    emoji: '✏️',
-    label: 'Stationery',
-    tileBgLight: 'bg-indigo-50 border-indigo-200/80',
-    tileBgDark: 'dark:bg-indigo-500/10 dark:border-indigo-500/25',
+  desserts: {
+    emoji: '🍰',
+    label: 'Desserts',
+    tileBgLight: 'bg-pink-50 border-pink-200/80',
+    tileBgDark: 'dark:bg-pink-500/10 dark:border-pink-500/25',
     pillClass:
-      'bg-indigo-100 text-indigo-900 dark:bg-indigo-500/20 dark:text-indigo-300',
+      'bg-pink-100 text-pink-900 dark:bg-pink-500/20 dark:text-pink-300',
   },
 };
 

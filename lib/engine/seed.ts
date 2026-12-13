@@ -1,6 +1,6 @@
 import { createInitialProducts } from './catalog';
 import { DEFAULT_ADMIN_SMS_SENDERS } from './constants';
-import { hashPin, normalizePhoneNumber } from './crypto';
+import { encryptAdminPinPreview, hashPin, normalizePhoneNumber } from './crypto';
 import {
   InMemoryRepository,
 } from './in-memory-repository';
@@ -205,6 +205,7 @@ export function createDemoSeedData(
     credentials.push({
       room_number: spec.room_number,
       pin_hash: hashPin(spec.pin),
+      pin_encrypted: encryptAdminPinPreview(spec.pin),
     });
 
     // Initialize every master catalog item with default stock = 0, then apply seeded counts.

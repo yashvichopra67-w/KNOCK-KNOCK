@@ -8,11 +8,14 @@ export async function GET(req: NextRequest) {
     const claimedRoom = req.nextUrl.searchParams.get('room_number');
     const roomNumber = await requireAuthenticatedRetailerRoom(req, claimedRoom);
     const data = await getEngine().getSellerDashboardData(roomNumber);
-    return NextResponse.json({
-      ...data,
-      admin_upi_id: process.env.ADMIN_UPI_ID || 'hosteldrop.admin@upi',
-      server_time: new Date().toISOString(),
-    });
+    return NextResponse.json(
+      {
+        ...data,
+        admin_upi_id: process.env.ADMIN_UPI_ID || 'hosteldrop.admin@upi',
+        server_time: new Date().toISOString(),
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (err) {
     return jsonError(err);
   }

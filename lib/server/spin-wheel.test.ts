@@ -83,7 +83,7 @@ describe('Streak Spin Wheel & Admin Odds Configuration', () => {
         {
           action: 'update_spin_settings',
           reward_title: 'Tata Surprise Gift Card',
-          reward_description: 'Fulfilled directly by HostelDrop Admin',
+          reward_description: 'Fulfilled directly by Knock Knock Admin',
           win_probability_pct: 15,
         },
         { cookie: adminCookie }

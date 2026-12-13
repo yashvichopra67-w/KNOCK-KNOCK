@@ -28,13 +28,16 @@ export async function GET(req?: NextRequest) {
       : summary;
 
     const products = buildBlindStorefrontProducts(filteredSummary);
-    return NextResponse.json({
-      products,
-      online_sellers_count: summary.online_sellers_count,
-      eligible_sellers_count: summary.eligible_sellers_count,
-      delivery_sellers_count: summary.delivery_sellers_count,
-      server_time: new Date().toISOString(),
-    });
+    return NextResponse.json(
+      {
+        products,
+        online_sellers_count: summary.online_sellers_count,
+        eligible_sellers_count: summary.eligible_sellers_count,
+        delivery_sellers_count: summary.delivery_sellers_count,
+        server_time: new Date().toISOString(),
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (err) {
     return jsonError(err);
   }

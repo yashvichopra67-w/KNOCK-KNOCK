@@ -38,15 +38,18 @@ export interface EngineStore {
   listProducts(): Promise<Product[]>;
   getProductById(productId: string): Promise<Product | null>;
   upsertProduct(product: Product): Promise<Product>;
+  deleteProduct(productId: string): Promise<void>;
 
   // Retailers
   listRetailers(): Promise<Retailer[]>;
   getRetailerByRoom(roomNumber: string): Promise<Retailer | null>;
   getRetailerByPhone(phoneNumber: string): Promise<Retailer | null>;
   upsertRetailer(retailer: Retailer): Promise<Retailer>;
+  touchRetailerLastLogin?(roomNumber: string, nowIso: string): Promise<void>;
   reassignRetailerRoom(oldRoom: string, newRoom: string): Promise<Retailer>;
 
   // Retailer credentials (server-only, never exposed to client queries)
+  listRetailerCredentials(): Promise<RetailerCredential[]>;
   getRetailerCredential(roomNumber: string): Promise<RetailerCredential | null>;
   setRetailerCredential(credential: RetailerCredential): Promise<void>;
 

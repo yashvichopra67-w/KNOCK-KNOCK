@@ -329,7 +329,12 @@ export async function recordRetailerLoginFailure(
 export async function clearRetailerLoginAttempts(keys: string[]): Promise<void> {
   if (isSupabaseConfigured()) {
     const supabase = getSupabaseAdminClient();
-    await supabase.rpc('clear_retailer_login_attempts', { p_keys: keys });
+    const { error } = await supabase.rpc('clear_retailer_login_attempts', {
+      p_keys: keys,
+    });
+    if (error) {
+      throw new Error(`Failed to clear login attempts: ${error.message}`);
+    }
     return;
   }
 

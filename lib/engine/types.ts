@@ -1,6 +1,6 @@
 export type Timestamp = string;
 
-export type ProductCategory = 'noodles' | 'snacks' | 'drinks' | 'stationery';
+export type ProductCategory = 'snacks' | 'others' | 'desserts';
 
 export interface Product {
   id: string;
@@ -30,6 +30,7 @@ export interface Retailer {
   blocked_reason?: string | null;
   closed_until: Timestamp | null;
   last_seen: Timestamp;
+  last_login_at?: Timestamp | null;
   last_assigned_at: Timestamp | null;
   completed_orders_count: number;
   pin_setup_required?: boolean;
@@ -50,6 +51,25 @@ export interface RetailerVerificationRequest {
 export interface RetailerCredential {
   room_number: string;
   pin_hash: string;
+  pin_encrypted?: string | null;
+}
+
+export interface AdminAccountDirectoryEntry {
+  id: string;
+  role: 'retailer' | 'consumer';
+  room_number: string | null;
+  display_name: string;
+  phone_number: string | null;
+  phone_verified_at?: Timestamp | null;
+  credit_balance_inr: number;
+  unpaid_dues_inr: number;
+  is_frozen: boolean;
+  is_blocked: boolean;
+  freeze_reason: string | null;
+  streak_count: number;
+  strikes_count: number;
+  pin_used: string | null;
+  pin_setup_required: boolean;
 }
 
 export interface RetailerStock {
@@ -66,6 +86,7 @@ export interface ConsumerDevice {
   display_name?: string | null;
   phone_number?: string | null;
   phone_verified_at?: Timestamp | null;
+  last_login_at?: Timestamp | null;
   is_blocked?: boolean;
   blocked_reason?: string | null;
   current_streak: number;

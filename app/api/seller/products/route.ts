@@ -2,14 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
 import { requireAuthenticatedRetailerRoom } from '@/lib/server/retailer-auth';
+import { isValidProductCategory } from '@/lib/engine/constants';
 import type { ProductCategory } from '@/lib/engine/types';
-
-const VALID_CATEGORIES = new Set<ProductCategory>([
-  'noodles',
-  'snacks',
-  'drinks',
-  'stationery',
-]);
 
 export async function POST(req: NextRequest) {
   try {
@@ -19,16 +13,16 @@ export async function POST(req: NextRequest) {
       body.room_number
     );
     const name = String(body.name ?? '').trim();
-    const category = String(body.category ?? '').trim() as ProductCategory;
+    const category = String(body.category ?? '').trim();
     const price = Number(body.price_inr ?? body.uniform_price_inr);
     const quantity =
       body.quantity !== undefined ? Number(body.quantity) : 1;
     const imageUrl =
       typeof body.image_url === 'string' ? body.image_url.trim() : undefined;
 
-    if (!VALID_CATEGORIES.has(category)) {
+    if (!isValidProductCategory(category)) {
       return NextResponse.json(
-        { error: 'Invalid category.' },
+        { error: 'Category must be one of: snacks, others, desserts.' },
         { status: 400 }
       );
     }
@@ -36,7 +30,7 @@ export async function POST(req: NextRequest) {
     const engine = getEngine();
     const created = await engine.createRetailerProduct(roomNumber, {
       name,
-      category,
+      category: category as ProductCategory,
       price_inr: price,
       quantity,
       image_url: imageUrl,

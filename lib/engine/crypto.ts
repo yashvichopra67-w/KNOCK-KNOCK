@@ -1,4 +1,11 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  randomInt,
+  randomUUID,
+} from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import {
   RETAILER_ROOM_FORMAT_HINT,
@@ -73,4 +80,68 @@ export function verifyPin(pin: string, storedHash: string): boolean {
     return false;
   }
   return bcrypt.compareSync(pin, storedHash);
+}
+
+const DEV_PIN_KEY_SEED =
+  'hosteldrop-dev-only-retailer-jwt-secret-change-in-prod';
+
+function getAdminPinPreviewKey(): Buffer | null {
+  const seed =
+    process.env.RETAILER_JWT_SECRET?.trim() ||
+    (process.env.NODE_ENV === 'production'
+      ? process.env.ADMIN_ACCESS_KEY?.trim() || ''
+      : DEV_PIN_KEY_SEED);
+  if (!seed) {
+    return null;
+  }
+  return createHash('sha256').update(`admin-pin-preview:${seed}`).digest();
+}
+
+export function encryptAdminPinPreview(pin: string): string | null {
+  const cleanPin = pin.trim();
+  if (!/^\d{4}$/.test(cleanPin)) {
+    return null;
+  }
+  const key = getAdminPinPreviewKey();
+  if (!key) {
+    return null;
+  }
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(cleanPin, 'utf8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return `pinv1.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+export function decryptAdminPinPreview(
+  encoded: string | null | undefined
+): string | null {
+  if (!encoded || typeof encoded !== 'string') {
+    return null;
+  }
+  const parts = encoded.trim().split('.');
+  if (parts.length !== 4 || parts[0] !== 'pinv1') {
+    return null;
+  }
+  const key = getAdminPinPreviewKey();
+  if (!key) {
+    return null;
+  }
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const ciphertext = Buffer.from(parts[3], 'base64url');
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]).toString('utf8');
+    return /^\d{4}$/.test(decrypted) ? decrypted : null;
+  } catch {
+    return null;
+  }
 }

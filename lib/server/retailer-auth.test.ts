@@ -42,6 +42,7 @@ import { POST as retailerSetupPinPost } from '@/app/api/retailer/setup-pin/route
 import { GET as sellerDashboardGet } from '@/app/api/seller/route';
 import { POST as sellerHeartbeatPost } from '@/app/api/seller/heartbeat/route';
 import { POST as sellerAcceptOrderPost } from '@/app/api/seller/orders/[id]/accept/route';
+import { PATCH as sellerSettingsPatch } from '@/app/api/seller/settings/route';
 import { PUT as sellerStockPut } from '@/app/api/seller/stock/route';
 import { POST as verifyHandoverPost } from '@/app/api/seller/orders/[id]/verify/route';
 import { POST as fulfillRewardPost } from '@/app/api/seller/rewards/[id]/fulfill/route';
@@ -986,7 +987,20 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     );
     expect(dupPhoneRes.status).toBe(400);
 
-    // 5. Admin sees request in live queue and can Decline & remove it
+    // 5. Status check confirms request stays pending until Admin acts
+    const pendingStatusRes = await retailerRequestGet(
+      new NextRequest(
+        'http://localhost:3000/api/retailer/request?room_number=611A'
+      )
+    );
+    expect(pendingStatusRes.status).toBe(200);
+    expect(await pendingStatusRes.json()).toEqual({
+      status: 'pending',
+      room_number: '611A',
+      pin_setup_required: false,
+    });
+
+    // 6. Admin sees request in live queue and can Decline/Reject it cleanly
     const adminList1 = await adminGet(
       new NextRequest('http://localhost:3000/api/admin', {
         headers: { cookie: adminCookie },
@@ -1009,7 +1023,19 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     );
     expect(declineRes.status).toBe(200);
 
-    // Room 611A is freed after Decline and can re-apply
+    const declinedStatusRes = await retailerRequestGet(
+      new NextRequest(
+        'http://localhost:3000/api/retailer/request?room_number=611A'
+      )
+    );
+    expect(declinedStatusRes.status).toBe(200);
+    expect(await declinedStatusRes.json()).toEqual({
+      status: 'declined',
+      room_number: '611A',
+      pin_setup_required: false,
+    });
+
+    // Room 611A can still re-apply after Decline
     const reReqRes = await retailerRequestPost(
       makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
         room_number: '611a',
@@ -1019,7 +1045,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(reReqRes.status).toBe(201);
     const reReqJson = await reReqRes.json();
 
-    // 6. Admin clicks Accept -> approves retailer ID with pin_setup_required=true
+    // 7. Admin clicks Accept -> approves retailer ID with pin_setup_required=true
     const approveRes = await adminPost(
       makeJsonRequest(
         'http://localhost:3000/api/admin',
@@ -1199,7 +1225,16 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     );
     expect(rejectRes.status).toBe(200);
 
-    // Verify 0009 SQL migration defines SECURITY DEFINER RPCs
+    const status703 = await (
+      await retailerRequestGet(
+        new NextRequest(
+          'http://localhost:3000/api/retailer/request?room_number=703C'
+        )
+      )
+    ).json();
+    expect(status703.status).toBe('declined');
+
+    // Verify 0009 & 0013 SQL migrations define SECURITY DEFINER RPCs & service_role grants
     const migration0009 = readFileSync(
       resolve(
         process.cwd(),
@@ -1212,5 +1247,295 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(migration0009).toContain('approve_retailer_verification_request');
     expect(migration0009).toContain('decline_retailer_verification_request');
     expect(migration0009).toContain('SECURITY DEFINER');
+
+    const migration0013 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0013_fix_spin_and_request_permissions.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0013).toContain('GRANT ALL ON TABLE public.spin_reward_claims TO service_role');
+    expect(migration0013).toContain('get_spin_reward_settings');
+    expect(migration0013).toContain('list_spin_reward_claims');
+    expect(migration0013).toContain('get_retailer_verification_request_status');
+  });
+
+  it('persists explicit Admin and Retailer save actions across /api/admin, /api/seller, and /api/catalog', async () => {
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+
+    // 1. Admin edits retailer profile & settings via update_retailer and verifies persistence
+    const badAdminUpiRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'update_retailer',
+          room_number: '101',
+          seller_name: 'Aarav Store',
+          upi_id: 'invalid-upi-no-at',
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(badAdminUpiRes.status).toBe(400);
+
+    const adminRetailerSaveRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'update_retailer',
+          room_number: '101',
+          seller_name: 'Aarav Night Mart',
+          upi_id: 'aarav101@okaxis',
+          is_open: true,
+          offers_delivery: true,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(adminRetailerSaveRes.status).toBe(200);
+    const adminRetailerSaveJson = await adminRetailerSaveRes.json();
+    expect(adminRetailerSaveJson.retailer.seller_name).toBe('Aarav Night Mart');
+    expect(adminRetailerSaveJson.retailer.upi_id).toBe('aarav101@okaxis');
+
+    // 2. Admin adds and edits a catalog product (strictly snacks/others/desserts)
+    const addProdRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'add_product',
+          name: 'Tedhe Medhe',
+          category: 'snacks',
+          uniform_price_inr: 20,
+          is_active: true,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(addProdRes.status).toBe(201);
+    const addProdJson = await addProdRes.json();
+
+    const editProdRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'audit_product',
+          product_id: addProdJson.product.id,
+          name: 'Tedhe Medhe Masala',
+          category: 'snacks',
+          uniform_price_inr: 25,
+          needs_admin_audit: false,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(editProdRes.status).toBe(200);
+
+    // Verify Admin GET reload reflects saved edits
+    const adminReload = await (
+      await adminGet(
+        new NextRequest('http://localhost:3000/api/admin', {
+          headers: { cookie: adminCookie },
+        })
+      )
+    ).json();
+    const r101 = adminReload.retailers.find(
+      (r: { room_number: string }) => r.room_number === '101'
+    );
+    expect(r101.seller_name).toBe('Aarav Night Mart');
+    expect(r101.upi_id).toBe('aarav101@okaxis');
+    const savedProd = adminReload.products.find(
+      (p: { id: string }) => p.id === addProdJson.product.id
+    );
+    expect(savedProd.name).toBe('Tedhe Medhe Masala');
+    expect(savedProd.uniform_price_inr).toBe(25);
+
+    // 3. Retailer logs in and saves settings + stock/price updates via /api/seller/settings & /api/seller/stock
+    const loginRes = await retailerLoginPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/login', 'POST', {
+        room_number: '101',
+        pin: '1111',
+      })
+    );
+    expect(loginRes.status).toBe(200);
+    const retailerCookie = loginRes.headers.get('set-cookie')!;
+
+    const badSettingsRes = await sellerSettingsPatch(
+      makeJsonRequest(
+        'http://localhost:3000/api/seller/settings',
+        'PATCH',
+        {
+          room_number: '101',
+          seller_name: '   ',
+        },
+        { cookie: retailerCookie }
+      )
+    );
+    expect(badSettingsRes.status).toBe(400);
+
+    const goodSettingsRes = await sellerSettingsPatch(
+      makeJsonRequest(
+        'http://localhost:3000/api/seller/settings',
+        'PATCH',
+        {
+          room_number: '101',
+          seller_name: 'Room 101 Express',
+          upi_id: 'express101@upi',
+          is_open: true,
+          offers_delivery: false,
+        },
+        { cookie: retailerCookie }
+      )
+    );
+    expect(goodSettingsRes.status).toBe(200);
+
+    const stockPutRes = await sellerStockPut(
+      makeJsonRequest(
+        'http://localhost:3000/api/seller/stock',
+        'PUT',
+        {
+          room_number: '101',
+          product_id: addProdJson.product.id,
+          quantity: 7,
+          price_inr: 22,
+        },
+        { cookie: retailerCookie }
+      )
+    );
+    expect(stockPutRes.status).toBe(200);
+
+    // Reload seller dashboard & admin dashboard to confirm persistence across views
+    const sellerDash = await (
+      await sellerDashboardGet(
+        new NextRequest('http://localhost:3000/api/seller?room_number=101', {
+          headers: { cookie: retailerCookie },
+        })
+      )
+    ).json();
+    expect(sellerDash.retailer.seller_name).toBe('Room 101 Express');
+    expect(sellerDash.retailer.upi_id).toBe('express101@upi');
+    expect(sellerDash.retailer.offers_delivery).toBe(false);
+    const sellerProd = sellerDash.products.find(
+      (p: { id: string }) => p.id === addProdJson.product.id
+    );
+    expect(sellerProd.quantity).toBe(7);
+    expect(sellerProd.effective_price_inr).toBe(22);
+
+    const adminAfterSellerSave = await (
+      await adminGet(
+        new NextRequest('http://localhost:3000/api/admin', {
+          headers: { cookie: adminCookie },
+        })
+      )
+    ).json();
+    const r101After = adminAfterSellerSave.retailers.find(
+      (r: { room_number: string }) => r.room_number === '101'
+    );
+    expect(r101After.seller_name).toBe('Room 101 Express');
+    expect(r101After.upi_id).toBe('express101@upi');
+    expect(r101After.offers_delivery).toBe(false);
+  });
+
+  it('builds complete Admin account_directory with Room, Phone, Credit & Dues, and PIN Used, without leaking credentials publicly', async () => {
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+
+    // Register a consumer so both retailers and consumers appear in account_directory
+    await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
+      phone_number: '9666111222',
+      room_number: '619',
+      display_name: 'Nikhil Buyer',
+    });
+
+    const adminRes = await adminGet(
+      new NextRequest('http://localhost:3000/api/admin', {
+        headers: { cookie: adminCookie },
+      })
+    );
+    expect(adminRes.status).toBe(200);
+    const rawAdminText = await adminRes.text();
+    expect(rawAdminText).not.toContain('pin_hash');
+    expect(rawAdminText).not.toContain('pin_encrypted');
+    const adminJson = JSON.parse(rawAdminText);
+
+    const directory = adminJson.account_directory as Array<{
+      role: string;
+      room_number: string | null;
+      phone_number: string | null;
+      credit_balance_inr: number;
+      unpaid_dues_inr: number;
+      pin_used: string | null;
+    }>;
+    expect(Array.isArray(directory)).toBe(true);
+    const r101Dir = directory.find(
+      (d) => d.role === 'retailer' && d.room_number === '101'
+    );
+    expect(r101Dir).toBeDefined();
+    expect(r101Dir?.phone_number).toBe('+919800000101');
+    expect(r101Dir?.pin_used).toBe('1111');
+
+    const c619Dir = directory.find(
+      (d) => d.role === 'consumer' && d.room_number === '619'
+    );
+    expect(c619Dir).toBeDefined();
+    expect(c619Dir?.phone_number).toBe('+919666111222');
+    expect(c619Dir?.pin_used).toBeNull();
+
+    // Public catalog and seller dashboard never expose pin_used, pin_encrypted, or pin_hash
+    const catText = await (await catalogGet()).text();
+    expect(catText).not.toContain('pin_used');
+    expect(catText).not.toContain('pin_hash');
+    expect(catText).not.toContain('pin_encrypted');
+
+    // Admin updates Room 101 phone, credit, dues, and PIN via admin_save_account
+    const saveRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'admin_save_account',
+          target_type: 'retailer',
+          target_id: '101',
+          new_room_number: '101',
+          phone_number: '9888777666',
+          credit_balance_inr: 15,
+          unpaid_dues_inr: 3,
+          pin: '7531',
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(saveRes.status).toBe(200);
+    const saveJson = await saveRes.json();
+    expect(saveJson.retailer.phone_number).toBe('+919888777666');
+    expect(saveJson.retailer.credit_balance_inr).toBe(15);
+    expect(saveJson.retailer.unpaid_dues_inr).toBe(3);
+    expect(saveJson.retailer.pin_used).toBe('7531');
+
+    // Retailer can now log in using the updated PIN (7531)
+    const loginNewPinRes = await retailerLoginPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/login', 'POST', {
+        room_number: '101',
+        pin: '7531',
+      })
+    );
+    expect(loginNewPinRes.status).toBe(200);
+
+    // Verify exact column order in AdminApp.tsx UI
+    const adminAppSource = readFileSync(
+      resolve(process.cwd(), 'components/AdminApp.tsx'),
+      'utf8'
+    );
+    const col1Idx = adminAppSource.indexOf('1. Room Number');
+    const col2Idx = adminAppSource.indexOf('2. Phone Number');
+    const col3Idx = adminAppSource.indexOf('3. Credit &amp; Dues');
+    const col4Idx = adminAppSource.indexOf('4. PIN Used');
+    expect(col1Idx).toBeGreaterThan(-1);
+    expect(col2Idx).toBeGreaterThan(col1Idx);
+    expect(col3Idx).toBeGreaterThan(col2Idx);
+    expect(col4Idx).toBeGreaterThan(col3Idx);
   });
 });

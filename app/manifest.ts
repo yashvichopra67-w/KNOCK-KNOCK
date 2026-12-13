@@ -5,7 +5,7 @@ export default function manifest(): MetadataRoute.Manifest {
     name: 'KNOCK-KNOCK — Late-Night Hostel Quick Commerce',
     short_name: 'KNOCK-KNOCK',
     description:
-      'Room-to-room hostel quick-commerce for noodles, snacks, drinks, and stationery.',
+      'Room-to-room hostel quick-commerce for snacks, desserts, and others.',
     start_url: '/',
     display: 'standalone',
     background_color: '#F7F8FA',

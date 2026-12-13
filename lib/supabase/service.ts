@@ -11,8 +11,12 @@ import {
   ROOM_NOT_AVAILABLE_MESSAGE,
   SELLER_REFUSAL_FLAG_THRESHOLD,
   SELLER_REFUSAL_FLAG_WINDOW_MS,
+  isValidProductCategory,
+  normalizeProductCategory,
 } from '@/lib/engine/constants';
 import {
+  decryptAdminPinPreview,
+  encryptAdminPinPreview,
   generateId,
   generateOtpCode,
   hashPin,
@@ -22,8 +26,8 @@ import {
   verifyPin,
 } from '@/lib/engine/crypto';
 import { EngineError, type EngineErrorCode } from '@/lib/engine/errors';
-import { createInitialSmsSenderNumbers } from '@/lib/engine/seed';
 import {
+  buildAdminAccountDirectory,
   toPublicRetailerView,
   type AdminRetailerSummary,
   type BuyerNotRespondingResult,
@@ -33,6 +37,7 @@ import {
   type VerifyHandoverResult,
 } from '@/lib/engine/engine';
 import type {
+  AdminAccountDirectoryEntry,
   AdminReassignRoomInput,
   AdminReassignRoomResult,
   BuyerOrderView,
@@ -134,6 +139,22 @@ function mapRpcError(error: {
   throw new Error(msg);
 }
 
+function isMissingColumnError(
+  error: { code?: string | null; message?: string | null } | null | undefined,
+  columnName?: string
+): boolean {
+  if (!error) return false;
+  const msg = error.message ?? '';
+  const isColumnErr =
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    (msg.includes('Could not find the') && msg.includes('column')) ||
+    msg.includes('schema cache');
+  if (!isColumnErr) return false;
+  if (!columnName) return true;
+  return msg.includes(columnName);
+}
+
 function toPublicRetailer(r: Retailer): PublicRetailerView {
   return toPublicRetailerView({
     ...r,
@@ -143,6 +164,36 @@ function toPublicRetailer(r: Retailer): PublicRetailerView {
 }
 
 export class SupabaseHostelDropService {
+  private async upsertCredentialPinPreview(
+    roomNumber: string,
+    pin: string
+  ): Promise<void> {
+    const encrypted = encryptAdminPinPreview(pin);
+    if (!encrypted) return;
+    const supabase = getSupabaseAdminClient();
+    const { error } = await supabase
+      .from('retailer_credentials')
+      .update({ pin_encrypted: encrypted })
+      .eq('room_number', roomNumber);
+    if (error && !isMissingColumnError(error, 'pin_encrypted')) {
+      throw new Error(error.message);
+    }
+  }
+
+  private async touchRetailerLastLogin(
+    roomNumber: string,
+    nowIso: string = new Date().toISOString()
+  ): Promise<void> {
+    const supabase = getSupabaseAdminClient();
+    const { error } = await supabase
+      .from('retailers')
+      .update({ last_login_at: nowIso })
+      .eq('room_number', roomNumber);
+    if (error && !isMissingColumnError(error, 'last_login_at')) {
+      throw new Error(error.message);
+    }
+  }
+
   private notifyRetailerRoom(roomNumber: string, event = 'refresh'): void {
     try {
       const supabase = getSupabaseAdminClient();
@@ -180,12 +231,23 @@ export class SupabaseHostelDropService {
     const supabase = getSupabaseAdminClient();
     const { data, error } = await supabase.rpc('get_catalog_availability');
     if (error) mapRpcError(error);
-    return data as {
+    const summary = data as {
       products: CatalogProductView[];
       listings: StorefrontListing[];
       online_sellers_count: number;
       eligible_sellers_count: number;
       delivery_sellers_count: number;
+    };
+    return {
+      ...summary,
+      products: (summary.products ?? []).map((p) => ({
+        ...p,
+        category: normalizeProductCategory(p.category, p.id || p.name),
+      })),
+      listings: (summary.listings ?? []).map((l) => ({
+        ...l,
+        category: normalizeProductCategory(l.category, l.product_id || l.name),
+      })),
     };
   }
 
@@ -341,7 +403,7 @@ export class SupabaseHostelDropService {
       }
     }
 
-    const activeSender = await this.getActiveSmsSenderNumber();
+    const senderNumber = process.env.TWILIO_FROM_NUMBER?.trim() || null;
     const otp = generateOtpCode();
     const challenge: PhoneOtpChallenge = {
       id: generateId('otp'),
@@ -364,7 +426,7 @@ export class SupabaseHostelDropService {
       challenge_id: challenge.id,
       phone_number: phoneNumber,
       room_number: roomNumber,
-      sender_number: activeSender?.phone_number ?? null,
+      sender_number: senderNumber,
       expires_at: challenge.expires_at,
       resend_available_at: new Date(nowMs + OTP_RESEND_COOLDOWN_MS).toISOString(),
       otp,
@@ -508,7 +570,9 @@ export class SupabaseHostelDropService {
           `Wrong room number — your account is already registered to Room ${existing.room_number}. Please coordinate with Admin (customer service) to change rooms.`
         );
       }
-      const patch: Partial<ConsumerDevice> = {};
+      const patch: Partial<ConsumerDevice> = {
+        last_login_at: nowIso,
+      };
       if (!existing.phone_verified_at) patch.phone_verified_at = nowIso;
       if (roomNumber && roomNumber !== existing.room_number) {
         patch.room_number = roomNumber;
@@ -516,22 +580,37 @@ export class SupabaseHostelDropService {
       if (displayName && displayName !== existing.display_name) {
         patch.display_name = displayName;
       }
-      if (Object.keys(patch).length > 0) {
-        const { data: updated, error: updErr } = await supabase
-          .from('consumer_devices')
-          .update(patch)
-          .eq('device_id', existing.device_id)
-          .select('*')
-          .single();
-        if (updErr) {
-          if (updErr.code === '23505') {
-            throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+      const { data: updated, error: updErr } = await supabase
+        .from('consumer_devices')
+        .update(patch)
+        .eq('device_id', existing.device_id)
+        .select('*')
+        .single();
+      if (updErr) {
+        if (isMissingColumnError(updErr, 'last_login_at')) {
+          const fallbackPatch = { ...patch };
+          delete fallbackPatch.last_login_at;
+          if (Object.keys(fallbackPatch).length === 0) return existing;
+          const { data: fbUpd, error: fbErr } = await supabase
+            .from('consumer_devices')
+            .update(fallbackPatch)
+            .eq('device_id', existing.device_id)
+            .select('*')
+            .single();
+          if (fbErr) {
+            if (fbErr.code === '23505') {
+              throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+            }
+            throw new Error(fbErr.message);
           }
-          throw new Error(updErr.message);
+          return fbUpd as ConsumerDevice;
         }
-        return updated as ConsumerDevice;
+        if (updErr.code === '23505') {
+          throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+        }
+        throw new Error(updErr.message);
       }
-      return existing;
+      return updated as ConsumerDevice;
     }
 
     const targetId = input.preferred_device_id?.trim() || generateId('dev');
@@ -543,18 +622,34 @@ export class SupabaseHostelDropService {
     if (devErr) throw new Error(devErr.message);
 
     if (byDevice) {
+      const baseUpdate = {
+        phone_number: phoneNumber,
+        phone_verified_at: nowIso,
+        ...(roomNumber ? { room_number: roomNumber } : {}),
+        ...(displayName ? { display_name: displayName } : {}),
+      };
       const { data: updated, error: updErr } = await supabase
         .from('consumer_devices')
-        .update({
-          phone_number: phoneNumber,
-          phone_verified_at: nowIso,
-          ...(roomNumber ? { room_number: roomNumber } : {}),
-          ...(displayName ? { display_name: displayName } : {}),
-        })
+        .update({ ...baseUpdate, last_login_at: nowIso })
         .eq('device_id', targetId)
         .select('*')
         .single();
       if (updErr) {
+        if (isMissingColumnError(updErr, 'last_login_at')) {
+          const { data: fbUpd, error: fbErr } = await supabase
+            .from('consumer_devices')
+            .update(baseUpdate)
+            .eq('device_id', targetId)
+            .select('*')
+            .single();
+          if (fbErr) {
+            if (fbErr.code === '23505') {
+              throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+            }
+            throw new Error(fbErr.message);
+          }
+          return fbUpd as ConsumerDevice;
+        }
         if (updErr.code === '23505') {
           throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
         }
@@ -563,20 +658,35 @@ export class SupabaseHostelDropService {
       return updated as ConsumerDevice;
     }
 
+    const baseInsert = {
+      device_id: targetId,
+      room_number: roomNumber,
+      display_name: displayName,
+      phone_number: phoneNumber,
+      phone_verified_at: nowIso,
+      is_blocked: false,
+      blocked_reason: null,
+    };
     const { data: inserted, error: insErr } = await supabase
       .from('consumer_devices')
-      .insert({
-        device_id: targetId,
-        room_number: roomNumber,
-        display_name: displayName,
-        phone_number: phoneNumber,
-        phone_verified_at: nowIso,
-        is_blocked: false,
-        blocked_reason: null,
-      })
+      .insert({ ...baseInsert, last_login_at: nowIso })
       .select('*')
       .single();
     if (insErr) {
+      if (isMissingColumnError(insErr, 'last_login_at')) {
+        const { data: fbIns, error: fbErr } = await supabase
+          .from('consumer_devices')
+          .insert(baseInsert)
+          .select('*')
+          .single();
+        if (fbErr) {
+          if (fbErr.code === '23505') {
+            throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
+          }
+          throw new Error(fbErr.message);
+        }
+        return fbIns as ConsumerDevice;
+      }
       if (insErr.code === '23505') {
         throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
       }
@@ -626,13 +736,30 @@ export class SupabaseHostelDropService {
 
   async getSpinRewardSettings(): Promise<SpinRewardSettings> {
     const supabase = getSupabaseAdminClient();
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'get_spin_reward_settings'
+    );
+    if (!rpcError && rpcData) {
+      return rpcData as SpinRewardSettings;
+    }
+    if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
+
     const { data, error } = await supabase
       .from('spin_reward_settings')
       .select('reward_title, reward_description, win_probability_pct, updated_at')
       .eq('id', 'default')
       .maybeSingle();
 
-    if (error || !data) {
+    if (error && error.code !== 'PGRST116') {
+      throw new Error(error.message);
+    }
+    if (!data) {
       return {
         reward_title: DEFAULT_SPIN_REWARD_TITLE,
         reward_description: DEFAULT_SPIN_REWARD_DESCRIPTION,
@@ -640,7 +767,11 @@ export class SupabaseHostelDropService {
         updated_at: new Date().toISOString(),
       };
     }
-    return data as SpinRewardSettings;
+    const row = data as SpinRewardSettings;
+    return {
+      ...row,
+      reward_description: row.reward_description.replace(/HostelDrop/gi, 'Knock Knock'),
+    };
   }
 
   async updateSpinRewardSettings(input: {
@@ -661,8 +792,27 @@ export class SupabaseHostelDropService {
       );
     }
     const cleanPct = Math.round(pct);
-    const nowIso = new Date().toISOString();
     const supabase = getSupabaseAdminClient();
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'update_spin_reward_settings',
+      {
+        p_reward_title: rewardTitle,
+        p_reward_description: rewardDescription,
+        p_win_probability_pct: cleanPct,
+      }
+    );
+    if (!rpcError && rpcData) {
+      return rpcData as SpinRewardSettings;
+    }
+    if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
+
+    const nowIso = new Date().toISOString();
     const { data, error } = await supabase
       .from('spin_reward_settings')
       .upsert(
@@ -685,6 +835,21 @@ export class SupabaseHostelDropService {
     deviceId?: string
   ): Promise<SpinRewardClaim[]> {
     const supabase = getSupabaseAdminClient();
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'list_spin_reward_claims',
+      { p_device_id: deviceId ?? null }
+    );
+    if (!rpcError && Array.isArray(rpcData)) {
+      return rpcData as SpinRewardClaim[];
+    }
+    if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
+
     let query = supabase
       .from('spin_reward_claims')
       .select('*')
@@ -694,7 +859,7 @@ export class SupabaseHostelDropService {
       query = query.eq('device_id', deviceId);
     }
     const { data, error } = await query;
-    if (error) return [];
+    if (error) throw new Error(error.message);
     return (data ?? []) as SpinRewardClaim[];
   }
 
@@ -916,6 +1081,10 @@ export class SupabaseHostelDropService {
       p_phone_number: phoneNumber,
     });
     if (error) mapRpcError(error);
+    if (pin) {
+      await this.upsertCredentialPinPreview(roomNumber, pin);
+    }
+    await this.touchRetailerLastLogin(roomNumber);
     return data as PublicRetailerView;
   }
 
@@ -972,6 +1141,7 @@ export class SupabaseHostelDropService {
       if (bindErr) throw new Error(bindErr.message);
     }
 
+    await this.touchRetailerLastLogin(retailer.room_number);
     return this.heartbeatRetailer(retailer.room_number);
   }
 
@@ -1000,7 +1170,9 @@ export class SupabaseHostelDropService {
         `Room ${roomNumber} is not registered yet. Use Create Seller Account.`
       );
     }
-    return this.heartbeatRetailer((row as { room_number: string }).room_number);
+    const targetRoom = (row as { room_number: string }).room_number;
+    await this.touchRetailerLastLogin(targetRoom);
+    return this.heartbeatRetailer(targetRoom);
   }
 
   async authenticateRetailer(
@@ -1050,6 +1222,9 @@ export class SupabaseHostelDropService {
         'Invalid room number or PIN.'
       );
     }
+
+    await this.upsertCredentialPinPreview(retailer.room_number, pin);
+    await this.touchRetailerLastLogin(retailer.room_number);
 
     return this.heartbeatRetailer(retailer.room_number);
   }
@@ -1181,11 +1356,31 @@ export class SupabaseHostelDropService {
       throw new EngineError('INVALID_INPUT', 'room_number is required.');
     }
     const supabase = getSupabaseAdminClient();
-    const { data: retailer } = await supabase
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'get_retailer_verification_request_status',
+      { p_room_number: roomNumber }
+    );
+    if (!rpcError && rpcData) {
+      return rpcData as {
+        status: 'none' | 'pending' | 'approved' | 'declined';
+        room_number: string;
+        pin_setup_required: boolean;
+      };
+    }
+    if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
+
+    const { data: retailer, error: retErr } = await supabase
       .from('retailers')
       .select('room_number, pin_setup_required')
       .ilike('room_number', roomNumber)
       .maybeSingle();
+    if (retErr) throw new Error(retErr.message);
     if (retailer) {
       return {
         status: 'approved',
@@ -1194,13 +1389,31 @@ export class SupabaseHostelDropService {
       };
     }
 
-    const { data: req } = await supabase
+    const { data: reqs, error: reqErr } = await supabase
       .from('retailer_verification_requests')
       .select('*')
       .ilike('room_number', roomNumber)
       .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .limit(10);
+    let list: RetailerVerificationRequest[];
+    if (reqErr) {
+      const { data: allReqs, error: listRpcErr } = await supabase.rpc(
+        'list_retailer_verification_requests'
+      );
+      if (listRpcErr || !Array.isArray(allReqs)) {
+        throw new Error(reqErr.message);
+      }
+      list = (allReqs as RetailerVerificationRequest[]).filter(
+        (r) => r.room_number.trim().toUpperCase() === roomNumber
+      );
+    } else {
+      list = (reqs ?? []) as RetailerVerificationRequest[];
+    }
+    const req =
+      list.find((r) => r.status === 'pending') ??
+      list.find((r) => r.status === 'approved') ??
+      list[0] ??
+      null;
     if (req) {
       return {
         status: req.status,
@@ -1366,7 +1579,7 @@ export class SupabaseHostelDropService {
 
     const { data: reqRow, error: reqErr } = await supabase
       .from('retailer_verification_requests')
-      .select('id, room_number')
+      .select('id, room_number, status')
       .eq('id', requestId)
       .maybeSingle();
     if (reqErr) throw new Error(reqErr.message);
@@ -1376,11 +1589,20 @@ export class SupabaseHostelDropService {
         'Retailer verification request not found.'
       );
     }
-    const { error: delErr } = await supabase
+    if (reqRow.status === 'approved') {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Approved retailer request cannot be rejected.'
+      );
+    }
+    const { error: updErr } = await supabase
       .from('retailer_verification_requests')
-      .delete()
+      .update({
+        status: 'declined',
+        reviewed_at: new Date().toISOString(),
+      })
       .eq('id', requestId);
-    if (delErr) throw new Error(delErr.message);
+    if (updErr) throw new Error(updErr.message);
     return { removed_id: reqRow.id, room_number: reqRow.room_number };
   }
 
@@ -1427,24 +1649,57 @@ export class SupabaseHostelDropService {
       );
     }
 
+    const encryptedPreview = encryptAdminPinPreview(pin);
     const { error: credErr } = await supabase
       .from('retailer_credentials')
       .upsert(
-        { room_number: retailer.room_number, pin_hash: hashPin(pin) },
+        encryptedPreview
+          ? {
+              room_number: retailer.room_number,
+              pin_hash: hashPin(pin),
+              pin_encrypted: encryptedPreview,
+            }
+          : { room_number: retailer.room_number, pin_hash: hashPin(pin) },
         { onConflict: 'room_number' }
       );
-    if (credErr) throw new Error(credErr.message);
+    if (credErr) {
+      if (isMissingColumnError(credErr, 'pin_encrypted')) {
+        const { error: fallbackCredErr } = await supabase
+          .from('retailer_credentials')
+          .upsert(
+            { room_number: retailer.room_number, pin_hash: hashPin(pin) },
+            { onConflict: 'room_number' }
+          );
+        if (fallbackCredErr) throw new Error(fallbackCredErr.message);
+      } else {
+        throw new Error(credErr.message);
+      }
+    }
 
-    const { data: updated, error: updErr } = await supabase
+    const nowIso = new Date().toISOString();
+    let { data: updated, error: updErr } = await supabase
       .from('retailers')
       .update({
         upi_id: upiId,
         pin_setup_required: false,
-        last_seen: new Date().toISOString(),
+        last_seen: nowIso,
+        last_login_at: nowIso,
       })
       .eq('room_number', retailer.room_number)
       .select('*')
       .single();
+    if (isMissingColumnError(updErr, 'last_login_at')) {
+      ({ data: updated, error: updErr } = await supabase
+        .from('retailers')
+        .update({
+          upi_id: upiId,
+          pin_setup_required: false,
+          last_seen: nowIso,
+        })
+        .eq('room_number', retailer.room_number)
+        .select('*')
+        .single());
+    }
     if (updErr) throw new Error(updErr.message);
 
     return toPublicRetailer(updated as Retailer);
@@ -1468,12 +1723,26 @@ export class SupabaseHostelDropService {
       upi_id?: string;
     }
   ): Promise<PublicRetailerView> {
+    if (patch.seller_name !== undefined && !patch.seller_name.trim()) {
+      throw new EngineError('INVALID_INPUT', 'Seller name cannot be empty.');
+    }
+    if (
+      patch.upi_id !== undefined &&
+      patch.upi_id.trim().length > 0 &&
+      !patch.upi_id.trim().includes('@')
+    ) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'A valid UPI ID (e.g. name@upi) is required.'
+      );
+    }
+
     const supabase = getSupabaseAdminClient();
     const { data, error } = await supabase.rpc('retailer_update_settings', {
       p_is_open: patch.is_open ?? null,
       p_offers_delivery: patch.offers_delivery ?? null,
-      p_seller_name: patch.seller_name ?? null,
-      p_upi_id: patch.upi_id ?? null,
+      p_seller_name: patch.seller_name?.trim() ?? null,
+      p_upi_id: patch.upi_id?.trim() ?? null,
       p_retailer_room: roomNumber,
     });
     if (error) mapRpcError(error);
@@ -1514,6 +1783,12 @@ export class SupabaseHostelDropService {
     const cleanName = input.name.trim();
     if (!cleanName) {
       throw new EngineError('INVALID_INPUT', 'Product name is required.');
+    }
+    if (!isValidProductCategory(input.category)) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Category must be one of: snacks, others, desserts.'
+      );
     }
     if (!Number.isFinite(input.price_inr) || input.price_inr <= 0) {
       throw new EngineError('INVALID_INPUT', 'Price must be a positive number.');
@@ -1564,119 +1839,40 @@ export class SupabaseHostelDropService {
       p_retailer_room: roomNumber,
     });
     if (error) mapRpcError(error);
-    return data as {
+    const dashboard = data as {
       retailer: PublicRetailerView;
       products: SellerProductView[];
       active_order: SellerOrderView | null;
       recent_orders: SellerOrderView[];
       reward_claims: RewardClaim[];
     };
+    return {
+      ...dashboard,
+      products: (dashboard.products ?? []).map((p) => ({
+        ...p,
+        category: normalizeProductCategory(p.category, p.id || p.name),
+      })),
+    };
   }
 
   async listSmsSenderNumbers(): Promise<SmsSenderNumber[]> {
-    const supabase = getSupabaseAdminClient();
-    const { data, error } = await supabase
-      .from('sms_sender_numbers')
-      .select('*')
-      .order('is_active', { ascending: false })
-      .order('created_at', { ascending: true });
-    if (error) throw new Error(error.message);
-
-    const rows = (data ?? []) as SmsSenderNumber[];
-    if (rows.length > 0) {
-      return rows;
-    }
-
-    const seeded = createInitialSmsSenderNumbers(new Date().toISOString());
-    if (seeded.length > 0) {
-      const { error: insErr } = await supabase
-        .from('sms_sender_numbers')
-        .upsert(seeded, { onConflict: 'phone_number' });
-      if (!insErr) return seeded;
-    }
-    return seeded;
+    return [];
   }
 
   async getActiveSmsSenderNumber(): Promise<SmsSenderNumber | null> {
-    const list = await this.listSmsSenderNumbers();
-    return list.find((s) => s.is_active) ?? list[0] ?? null;
+    return null;
   }
 
-  async addSmsSenderNumber(input: {
-    phone_number: string;
-    label?: string;
-    set_active?: boolean;
-  }): Promise<SmsSenderNumber[]> {
-    const phoneNumber = normalizePhoneNumber(input.phone_number);
-    const label = input.label?.trim() || 'Admin Sender';
-    const existing = await this.listSmsSenderNumbers();
-    const shouldActivate = Boolean(input.set_active) || existing.length === 0;
-    const supabase = getSupabaseAdminClient();
-
-    if (shouldActivate) {
-      await supabase
-        .from('sms_sender_numbers')
-        .update({ is_active: false })
-        .eq('is_active', true);
-    }
-
-    const { error } = await supabase.from('sms_sender_numbers').upsert(
-      {
-        phone_number: phoneNumber,
-        label,
-        is_active: shouldActivate,
-        created_at: new Date().toISOString(),
-      },
-      { onConflict: 'phone_number' }
-    );
-    if (error) throw new Error(error.message);
-    return this.listSmsSenderNumbers();
+  async addSmsSenderNumber(): Promise<SmsSenderNumber[]> {
+    return [];
   }
 
-  async setActiveSmsSenderNumber(
-    phoneNumberRaw: string
-  ): Promise<SmsSenderNumber[]> {
-    const phoneNumber = normalizePhoneNumber(phoneNumberRaw);
-    const supabase = getSupabaseAdminClient();
-    const { error } = await supabase.rpc('admin_set_active_sms_sender', {
-      p_phone_number: phoneNumber,
-    });
-    if (error) mapRpcError(error);
-    return this.listSmsSenderNumbers();
+  async setActiveSmsSenderNumber(): Promise<SmsSenderNumber[]> {
+    return [];
   }
 
-  async removeSmsSenderNumber(
-    phoneNumberRaw: string
-  ): Promise<SmsSenderNumber[]> {
-    const phoneNumber = normalizePhoneNumber(phoneNumberRaw);
-    const all = await this.listSmsSenderNumbers();
-    const target = all.find((s) => s.phone_number === phoneNumber);
-    if (!target) {
-      throw new EngineError(
-        'INVALID_INPUT',
-        `Sender number '${phoneNumber}' not found.`
-      );
-    }
-    if (all.length <= 1) {
-      throw new EngineError(
-        'INVALID_INPUT',
-        'At least one admin SMS sender number must remain configured.'
-      );
-    }
-    const supabase = getSupabaseAdminClient();
-    const { error } = await supabase
-      .from('sms_sender_numbers')
-      .delete()
-      .eq('phone_number', phoneNumber);
-    if (error) throw new Error(error.message);
-
-    if (target.is_active) {
-      const next = all.find((s) => s.phone_number !== phoneNumber);
-      if (next) {
-        await this.setActiveSmsSenderNumber(next.phone_number);
-      }
-    }
-    return this.listSmsSenderNumbers();
+  async removeSmsSenderNumber(): Promise<SmsSenderNumber[]> {
+    return [];
   }
 
   private async listRetailerVerificationRequestsForAdmin(): Promise<
@@ -1696,12 +1892,6 @@ export class SupabaseHostelDropService {
       .order('created_at', { ascending: false })
       .limit(100);
     if (error) {
-      if (
-        error.code === '42P01' ||
-        error.message.includes('does not exist')
-      ) {
-        return [];
-      }
       throw new Error(error.message);
     }
     const rows = (data ?? []) as RetailerVerificationRequest[];
@@ -1716,6 +1906,7 @@ export class SupabaseHostelDropService {
     retailers: AdminRetailerSummary[];
     retailer_requests: RetailerVerificationRequest[];
     consumers: ConsumerDevice[];
+    account_directory: AdminAccountDirectoryEntry[];
     flagged_orders: SellerOrderView[];
     recent_orders: SellerOrderView[];
     refusal_logs: SellerRefusalLog[];
@@ -1736,10 +1927,10 @@ export class SupabaseHostelDropService {
       { data: refusalLogs, error: refErr },
       { data: products, error: prodErr },
       { data: rewardClaims, error: claimErr },
-      smsSenderNumbers,
       spinSettings,
       spinClaims,
       retailerRequests,
+      credPreviewRes,
     ] = await Promise.all([
       supabase.from('retailers').select('*').order('room_number', { ascending: true }),
       supabase.from('consumer_devices').select('*'),
@@ -1769,10 +1960,10 @@ export class SupabaseHostelDropService {
         .select('*')
         .order('created_at', { ascending: false })
         .limit(50),
-      this.listSmsSenderNumbers(),
       this.getSpinRewardSettings(),
       this.listSpinRewardClaims(),
       this.listRetailerVerificationRequestsForAdmin(),
+      supabase.from('retailer_credentials').select('room_number, pin_encrypted'),
     ]);
 
     if (retErr) throw new Error(retErr.message);
@@ -1782,6 +1973,20 @@ export class SupabaseHostelDropService {
     if (refErr) throw new Error(refErr.message);
     if (prodErr) throw new Error(prodErr.message);
     if (claimErr) throw new Error(claimErr.message);
+    if (
+      credPreviewRes.error &&
+      !isMissingColumnError(credPreviewRes.error, 'pin_encrypted')
+    ) {
+      throw new Error(credPreviewRes.error.message);
+    }
+
+    const pinByRoom = new Map<string, string | null>();
+    for (const row of (credPreviewRes.data ?? []) as Array<{
+      room_number: string;
+      pin_encrypted?: string | null;
+    }>) {
+      pinByRoom.set(row.room_number, decryptAdminPinPreview(row.pin_encrypted));
+    }
 
     const orderMap = new Map<string, Order>();
     for (const o of (orders ?? []) as Order[]) {
@@ -1833,6 +2038,9 @@ export class SupabaseHostelDropService {
         ...toPublicRetailer(r),
         refusals_last_24h: count,
         is_flagged_high_refusals: count >= SELLER_REFUSAL_FLAG_THRESHOLD,
+        pin_used: r.pin_setup_required
+          ? null
+          : (pinByRoom.get(r.room_number) ?? null),
       };
     });
 
@@ -1843,22 +2051,382 @@ export class SupabaseHostelDropService {
         order.is_flagged || order.wrong_attempts >= MAX_WRONG_SECRET_ATTEMPTS,
     }));
 
+    const sortedConsumers = ((consumers ?? []) as ConsumerDevice[]).sort((a, b) =>
+      (a.phone_number ?? a.device_id).localeCompare(
+        b.phone_number ?? b.device_id
+      )
+    );
+
     return {
       retailers: adminRetailers,
       retailer_requests: retailerRequests,
-      consumers: ((consumers ?? []) as ConsumerDevice[]).sort((a, b) =>
-        (a.phone_number ?? a.device_id).localeCompare(
-          b.phone_number ?? b.device_id
-        )
-      ),
+      consumers: sortedConsumers,
+      account_directory: buildAdminAccountDirectory({
+        retailers: adminRetailers,
+        consumers: sortedConsumers,
+        nowMs,
+      }),
       flagged_orders: orderViews.filter((v) => v.order.is_flagged),
       recent_orders: orderViews,
       refusal_logs: (refusalLogs ?? []) as SellerRefusalLog[],
-      products: (products ?? []) as Product[],
+      products: ((products ?? []) as Product[]).map((p) => ({
+        ...p,
+        category: normalizeProductCategory(p.category, p.id || p.name),
+      })),
       reward_claims: (rewardClaims ?? []) as RewardClaim[],
-      sms_sender_numbers: smsSenderNumbers,
+      sms_sender_numbers: [],
       spin_settings: spinSettings,
       spin_claims: spinClaims,
+    };
+  }
+
+  async adminUpdateRetailer(
+    roomNumber: string,
+    patch: {
+      seller_name?: string;
+      upi_id?: string;
+      is_open?: boolean;
+      offers_delivery?: boolean;
+    }
+  ): Promise<PublicRetailerView> {
+    if (patch.seller_name !== undefined && !patch.seller_name.trim()) {
+      throw new EngineError('INVALID_INPUT', 'Seller name cannot be empty.');
+    }
+    if (
+      patch.upi_id !== undefined &&
+      patch.upi_id.trim().length > 0 &&
+      !patch.upi_id.trim().includes('@')
+    ) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'A valid UPI ID (e.g. name@upi) is required.'
+      );
+    }
+
+    const supabase = getSupabaseAdminClient();
+    const { data: existingRow, error: fetchErr } = await supabase
+      .from('retailers')
+      .select('*')
+      .eq('room_number', roomNumber)
+      .maybeSingle();
+    if (fetchErr) throw new Error(fetchErr.message);
+    if (!existingRow) {
+      throw new EngineError(
+        'RETAILER_NOT_FOUND',
+        `Retailer room ${roomNumber} not found.`
+      );
+    }
+    const existing = existingRow as Retailer;
+    if (patch.is_open === true && existing.is_blocked) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Unblock the retailer before opening their store.'
+      );
+    }
+
+    const updatePatch: Record<string, unknown> = {
+      seller_name: patch.seller_name?.trim() || existing.seller_name,
+      upi_id:
+        patch.upi_id !== undefined ? patch.upi_id.trim() : existing.upi_id,
+      is_open: patch.is_open ?? existing.is_open,
+      offers_delivery: patch.offers_delivery ?? existing.offers_delivery,
+    };
+
+    const { data, error } = await supabase
+      .from('retailers')
+      .update(updatePatch)
+      .eq('room_number', existing.room_number)
+      .select('*')
+      .single();
+    if (error) throw new Error(error.message);
+    this.notifyRetailerRoom(existing.room_number, 'profile_updated');
+    return toPublicRetailer(data as Retailer);
+  }
+
+  async adminSaveAccount(input: {
+    target_type: 'retailer' | 'consumer';
+    target_id: string;
+    new_room_number?: string;
+    phone_number?: string | null;
+    credit_balance_inr?: number;
+    unpaid_dues_inr?: number;
+    pin?: string;
+    release_conflicting_consumer?: boolean;
+  }): Promise<{
+    target_type: 'retailer' | 'consumer';
+    retailer?: AdminRetailerSummary;
+    consumer?: ConsumerDevice;
+  }> {
+    const targetId = input.target_id.trim();
+    if (!targetId) {
+      throw new EngineError('INVALID_INPUT', 'target_id is required.');
+    }
+    const cleanPin = input.pin !== undefined ? input.pin.trim() : undefined;
+    if (cleanPin !== undefined && cleanPin.length > 0 && !/^\d{4}$/.test(cleanPin)) {
+      throw new EngineError('INVALID_INPUT', 'PIN must be exactly 4 digits.');
+    }
+
+    const normalizedPhone =
+      input.phone_number === undefined
+        ? undefined
+        : input.phone_number === null || input.phone_number.trim() === ''
+          ? null
+          : normalizePhoneNumber(input.phone_number);
+
+    const supabase = getSupabaseAdminClient();
+    const nowIso = new Date().toISOString();
+
+    if (input.target_type === 'retailer') {
+      if (
+        input.credit_balance_inr !== undefined &&
+        (!Number.isFinite(input.credit_balance_inr) ||
+          input.credit_balance_inr < 0)
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Credit balance must be 0 or greater.'
+        );
+      }
+      if (
+        input.unpaid_dues_inr !== undefined &&
+        (!Number.isFinite(input.unpaid_dues_inr) || input.unpaid_dues_inr < 0)
+      ) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Unpaid dues must be 0 or greater.'
+        );
+      }
+
+      const { data: existingRow, error: fetchErr } = await supabase
+        .from('retailers')
+        .select('*')
+        .ilike('room_number', targetId)
+        .maybeSingle();
+      if (fetchErr) throw new Error(fetchErr.message);
+      if (!existingRow) {
+        throw new EngineError(
+          'RETAILER_NOT_FOUND',
+          `Retailer room ${targetId} not found.`
+        );
+      }
+
+      let activeRoom = (existingRow as Retailer).room_number;
+      const requestedNewRoom =
+        input.new_room_number !== undefined && input.new_room_number.trim()
+          ? normalizeRoomNumber(input.new_room_number)
+          : null;
+
+      if (requestedNewRoom && requestedNewRoom !== activeRoom) {
+        const reassigned = await this.adminReassignRoom({
+          target_type: 'retailer',
+          target_id: activeRoom,
+          new_room_number: requestedNewRoom,
+          release_conflicting_consumer: input.release_conflicting_consumer,
+        });
+        activeRoom = reassigned.new_room_number;
+      }
+
+      const { data: currentRow, error: curErr } = await supabase
+        .from('retailers')
+        .select('*')
+        .eq('room_number', activeRoom)
+        .single();
+      if (curErr) throw new Error(curErr.message);
+      const current = currentRow as Retailer;
+
+      if (normalizedPhone) {
+        const { data: phoneOwner, error: phoneErr } = await supabase
+          .from('retailers')
+          .select('room_number')
+          .eq('phone_number', normalizedPhone)
+          .neq('room_number', current.room_number)
+          .maybeSingle();
+        if (phoneErr) throw new Error(phoneErr.message);
+        if (phoneOwner) {
+          throw new EngineError(
+            'INVALID_INPUT',
+            `Phone number ${normalizedPhone} is already registered to Room ${(phoneOwner as { room_number: string }).room_number}.`
+          );
+        }
+      }
+
+      const nextCredit =
+        input.credit_balance_inr !== undefined
+          ? Math.round(input.credit_balance_inr)
+          : current.credit_balance_inr;
+      const nextDues =
+        input.unpaid_dues_inr !== undefined
+          ? Math.round(input.unpaid_dues_inr)
+          : current.unpaid_dues_inr;
+      const nextPhone =
+        normalizedPhone !== undefined
+          ? normalizedPhone
+          : current.phone_number ?? null;
+
+      let nextPinSetupRequired = Boolean(current.pin_setup_required);
+      if (cleanPin && /^\d{4}$/.test(cleanPin)) {
+        const encryptedPreview = encryptAdminPinPreview(cleanPin);
+        const { error: credErr } = await supabase
+          .from('retailer_credentials')
+          .upsert(
+            encryptedPreview
+              ? {
+                  room_number: current.room_number,
+                  pin_hash: hashPin(cleanPin),
+                  pin_encrypted: encryptedPreview,
+                }
+              : {
+                  room_number: current.room_number,
+                  pin_hash: hashPin(cleanPin),
+                },
+            { onConflict: 'room_number' }
+          );
+        if (credErr) {
+          if (isMissingColumnError(credErr, 'pin_encrypted')) {
+            const { error: fallbackCredErr } = await supabase
+              .from('retailer_credentials')
+              .upsert(
+                {
+                  room_number: current.room_number,
+                  pin_hash: hashPin(cleanPin),
+                },
+                { onConflict: 'room_number' }
+              );
+            if (fallbackCredErr) throw new Error(fallbackCredErr.message);
+          } else {
+            throw new Error(credErr.message);
+          }
+        }
+        nextPinSetupRequired = false;
+      }
+
+      const { data: updatedRow, error: updErr } = await supabase
+        .from('retailers')
+        .update({
+          phone_number: nextPhone,
+          phone_verified_at:
+            normalizedPhone === undefined
+              ? current.phone_verified_at ?? null
+              : nextPhone
+                ? current.phone_verified_at ?? nowIso
+                : null,
+          credit_balance_inr: nextCredit,
+          unpaid_dues_inr: nextDues,
+          billing_cycle_started_at:
+            nextDues === 0 && current.unpaid_dues_inr > 0
+              ? nowIso
+              : current.billing_cycle_started_at,
+          pin_setup_required: nextPinSetupRequired,
+        })
+        .eq('room_number', current.room_number)
+        .select('*')
+        .single();
+      if (updErr) throw new Error(updErr.message);
+
+      this.notifyRetailerRoom(current.room_number, 'profile_updated');
+
+      const { data: credRow, error: credReadErr } = await supabase
+        .from('retailer_credentials')
+        .select('pin_encrypted')
+        .eq('room_number', current.room_number)
+        .maybeSingle();
+      if (credReadErr && !isMissingColumnError(credReadErr, 'pin_encrypted')) {
+        throw new Error(credReadErr.message);
+      }
+
+      const updated = updatedRow as Retailer;
+      return {
+        target_type: 'retailer',
+        retailer: {
+          ...toPublicRetailer(updated),
+          refusals_last_24h: 0,
+          is_flagged_high_refusals: false,
+          pin_used: updated.pin_setup_required
+            ? null
+            : decryptAdminPinPreview(
+                (credRow as { pin_encrypted?: string | null } | null)
+                  ?.pin_encrypted
+              ),
+        },
+      };
+    }
+
+    const { data: consumerPre, error: cFetchErr } = await supabase
+      .from('consumer_devices')
+      .select('*')
+      .eq('device_id', targetId)
+      .maybeSingle();
+    if (cFetchErr) throw new Error(cFetchErr.message);
+    if (!consumerPre) {
+      throw new EngineError('INVALID_INPUT', `Consumer '${targetId}' not found.`);
+    }
+
+    const currentConsumerPre = consumerPre as ConsumerDevice;
+    if (input.new_room_number !== undefined) {
+      const trimmedRoom = input.new_room_number.trim();
+      if (!trimmedRoom && currentConsumerPre.room_number) {
+        await this.adminReleaseConsumerRoom(targetId);
+      } else if (trimmedRoom) {
+        const nextNormRoom = normalizeRoomNumber(trimmedRoom);
+        if (nextNormRoom !== currentConsumerPre.room_number) {
+          await this.adminReassignRoom({
+            target_type: 'consumer',
+            target_id: targetId,
+            new_room_number: nextNormRoom,
+            release_conflicting_consumer: input.release_conflicting_consumer,
+          });
+        }
+      }
+    }
+
+    const { data: currentConsumerRow, error: cReloadErr } = await supabase
+      .from('consumer_devices')
+      .select('*')
+      .eq('device_id', targetId)
+      .single();
+    if (cReloadErr) throw new Error(cReloadErr.message);
+    const currentConsumer = currentConsumerRow as ConsumerDevice;
+
+    if (normalizedPhone) {
+      const { data: phoneConsumer, error: pErr } = await supabase
+        .from('consumer_devices')
+        .select('device_id')
+        .eq('phone_number', normalizedPhone)
+        .neq('device_id', currentConsumer.device_id)
+        .maybeSingle();
+      if (pErr) throw new Error(pErr.message);
+      if (phoneConsumer) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          `Phone number ${normalizedPhone} is already linked to another buyer device.`
+        );
+      }
+    }
+
+    const nextPhone =
+      normalizedPhone !== undefined
+        ? normalizedPhone
+        : currentConsumer.phone_number ?? null;
+
+    const { data: updatedConsumer, error: cUpdErr } = await supabase
+      .from('consumer_devices')
+      .update({
+        phone_number: nextPhone,
+        phone_verified_at:
+          normalizedPhone === undefined
+            ? currentConsumer.phone_verified_at ?? null
+            : nextPhone
+              ? currentConsumer.phone_verified_at ?? nowIso
+              : null,
+      })
+      .eq('device_id', currentConsumer.device_id)
+      .select('*')
+      .single();
+    if (cUpdErr) throw new Error(cUpdErr.message);
+
+    return {
+      target_type: 'consumer',
+      consumer: updatedConsumer as ConsumerDevice,
     };
   }
 
@@ -2022,6 +2590,12 @@ export class SupabaseHostelDropService {
     if (!cleanName) {
       throw new EngineError('INVALID_INPUT', 'Product name is required.');
     }
+    if (!isValidProductCategory(input.category)) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Category must be one of: snacks, others, desserts.'
+      );
+    }
     if (!Number.isFinite(input.uniform_price_inr) || input.uniform_price_inr <= 0) {
       throw new EngineError(
         'INVALID_INPUT',
@@ -2066,11 +2640,24 @@ export class SupabaseHostelDropService {
       is_active?: boolean;
       needs_admin_audit?: boolean;
       uniform_price_inr?: number;
+      category?: ProductCategory;
       name?: string;
       image_url?: string;
       is_removed?: boolean;
     }
   ): Promise<Product> {
+    if (
+      patch.category !== undefined &&
+      !isValidProductCategory(patch.category)
+    ) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Category must be one of: snacks, others, desserts.'
+      );
+    }
+    if (patch.name !== undefined && !patch.name.trim()) {
+      throw new EngineError('INVALID_INPUT', 'Product name cannot be empty.');
+    }
     if (
       patch.uniform_price_inr !== undefined &&
       (!Number.isFinite(patch.uniform_price_inr) || patch.uniform_price_inr <= 0)
@@ -2098,6 +2685,7 @@ export class SupabaseHostelDropService {
       is_active: patch.is_active ?? current.is_active,
       needs_admin_audit: patch.needs_admin_audit ?? current.needs_admin_audit,
       is_removed: patch.is_removed ?? current.is_removed ?? false,
+      category: patch.category ?? current.category,
       uniform_price_inr:
         patch.uniform_price_inr !== undefined
           ? Math.round(patch.uniform_price_inr)
@@ -2119,10 +2707,75 @@ export class SupabaseHostelDropService {
   }
 
   async removeProductByAdmin(productId: string): Promise<Product> {
-    return this.auditProduct(productId, {
+    const supabase = getSupabaseAdminClient();
+    const { data: existing, error: fetchErr } = await supabase
+      .from('products')
+      .select('*')
+      .eq('id', productId)
+      .maybeSingle();
+
+    if (fetchErr) throw new Error(fetchErr.message);
+    if (!existing) {
+      throw new EngineError('PRODUCT_NOT_FOUND', 'Product not found.');
+    }
+
+    // Clear stock references first, then execute a real DELETE on public.products.
+    const { error: stockDelErr } = await supabase
+      .from('retailer_stock')
+      .delete()
+      .eq('product_id', productId);
+    if (stockDelErr) {
+      throw new Error(`Failed to remove product stock: ${stockDelErr.message}`);
+    }
+
+    const { error: delErr } = await supabase
+      .from('products')
+      .delete()
+      .eq('id', productId);
+
+    if (delErr) {
+      // If historical order_items reference this product (FK 23503), soft-delete permanently.
+      if (delErr.code === '23503') {
+        return this.auditProduct(productId, {
+          is_active: false,
+          is_removed: true,
+        });
+      }
+      throw new Error(`Failed to delete product: ${delErr.message}`);
+    }
+
+    return {
+      ...(existing as Product),
       is_active: false,
       is_removed: true,
-    });
+    };
+  }
+
+  private async ensureProductImagesBucket(): Promise<void> {
+    const supabase = getSupabaseAdminClient();
+    const { data: buckets, error: listErr } = await supabase.storage.listBuckets();
+    if (listErr) {
+      throw new Error(`Storage bucket lookup failed: ${listErr.message}`);
+    }
+    if (!(buckets ?? []).some((b) => b.id === 'product-images')) {
+      const { error: createErr } = await supabase.storage.createBucket(
+        'product-images',
+        {
+          public: true,
+          fileSizeLimit: 2 * 1024 * 1024,
+          allowedMimeTypes: [
+            'image/png',
+            'image/jpeg',
+            'image/webp',
+            'image/gif',
+            'image/svg+xml',
+          ],
+        }
+      );
+      if (createErr && !createErr.message.toLowerCase().includes('already exists')) {
+        throw new Error(`Storage bucket creation failed: ${createErr.message}`);
+      }
+    }
   }
 
   async uploadRetailerListingImage(
@@ -2142,20 +2795,7 @@ export class SupabaseHostelDropService {
     const ext = extMap[contentType] ?? 'png';
     const objectPath = `retailers/${roomNumber}/${productId}-${Date.now()}.${ext}`;
 
-    const { data: buckets } = await supabase.storage.listBuckets();
-    if (!(buckets ?? []).some((b) => b.id === 'product-images')) {
-      await supabase.storage.createBucket('product-images', {
-        public: true,
-        fileSizeLimit: 2 * 1024 * 1024,
-        allowedMimeTypes: [
-          'image/png',
-          'image/jpeg',
-          'image/webp',
-          'image/gif',
-          'image/svg+xml',
-        ],
-      });
-    }
+    await this.ensureProductImagesBucket();
 
     const { error: uploadErr } = await supabase.storage
       .from('product-images')
@@ -2168,12 +2808,13 @@ export class SupabaseHostelDropService {
       .from('product-images')
       .getPublicUrl(objectPath);
 
-    const { data: curStock } = await supabase
+    const { data: curStock, error: curStockErr } = await supabase
       .from('retailer_stock')
       .select('quantity')
       .eq('retailer_room', roomNumber)
       .eq('product_id', productId)
       .maybeSingle();
+    if (curStockErr) throw new Error(curStockErr.message);
 
     return this.updateRetailerStock(
       roomNumber,
@@ -2211,21 +2852,7 @@ export class SupabaseHostelDropService {
     const ext = extMap[contentType] ?? 'png';
     const objectPath = `${productId}/${Date.now()}.${ext}`;
 
-    // Ensure bucket exists if running against a fresh Supabase project
-    const { data: buckets } = await supabase.storage.listBuckets();
-    if (!(buckets ?? []).some((b) => b.id === 'product-images')) {
-      await supabase.storage.createBucket('product-images', {
-        public: true,
-        fileSizeLimit: 2 * 1024 * 1024,
-        allowedMimeTypes: [
-          'image/png',
-          'image/jpeg',
-          'image/webp',
-          'image/gif',
-          'image/svg+xml',
-        ],
-      });
-    }
+    await this.ensureProductImagesBucket();
 
     const { error: uploadErr } = await supabase.storage
       .from('product-images')
