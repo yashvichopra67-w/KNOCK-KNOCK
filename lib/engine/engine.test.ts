@@ -1502,33 +1502,59 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
       'utf8'
     );
     expect(sellerUiSource).toContain('Incoming Order Requests');
+    expect(sellerUiSource).toContain('Incoming Requests (');
     expect(sellerUiSource).toContain('Active Orders In Progress');
-    expect(sellerUiSource).toContain('seenPendingOrderIdsRef');
-    expect(sellerUiSource).toContain('seenOrderIdsRef');
+    expect(sellerUiSource).toContain('alertedOrderIdsRef');
+    expect(sellerUiSource).toContain('arrivalToasts');
+    expect(sellerUiSource).toContain('dashboardFetchSeqRef');
     expect(sellerUiSource).toContain('Incoming Order Alert');
     expect(sellerUiSource).not.toContain('lastAlertedOrderIdRef');
     expect(sellerUiSource).not.toContain('primaryPendingOrder');
 
-    // Accepting 2nd order while 1st order is active leaves BOTH active independently
-    const oA = await engine.placeOrder({
-      device_id: 'dev-multi-accept-1',
-      delivery_type: 'pickup',
-      items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
-    });
-    const oB = await engine.placeOrder({
-      device_id: 'dev-multi-accept-2',
-      delivery_type: 'delivery',
-      consumer_room: '502',
-      items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
-    });
-    await engine.acceptOrderBySeller(oA.order.id, '101');
-    await engine.acceptOrderBySeller(oB.order.id, '101');
+    // Accepting 2nd order while 1st order is active leaves BOTH active independently,
+    // and simultaneous Promise.all arrivals for multiple consumers all persist in active_orders.
+    await engine.updateRetailerStock('101', 'tedhe-medhe', 6);
+    const [sim1, sim2, sim3] = await Promise.all([
+      engine.placeOrder({
+        device_id: 'dev-sim-1',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
+      }),
+      engine.placeOrder({
+        device_id: 'dev-sim-2',
+        delivery_type: 'delivery',
+        consumer_room: '502',
+        items: [{ product_id: 'tedhe-medhe', quantity: 2 }],
+      }),
+      engine.placeOrder({
+        device_id: 'dev-sim-3',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
+      }),
+    ]);
+    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(2);
+
+    const dashAllPending = await engine.getSellerDashboardData('101');
+    const pendingSimIds = dashAllPending.active_orders
+      .filter((v) => v.order.status === 'pending_confirmation')
+      .map((v) => v.order.id);
+    expect(pendingSimIds).toEqual(
+      expect.arrayContaining([sim1.order.id, sim2.order.id, sim3.order.id])
+    );
+
+    await engine.acceptOrderBySeller(sim1.order.id, '101');
+    await engine.acceptOrderBySeller(sim2.order.id, '101');
     const dashBothActive = await engine.getSellerDashboardData('101');
     const activeIds = dashBothActive.active_orders
       .filter((v) => v.order.status === 'active')
       .map((v) => v.order.id);
-    expect(activeIds).toContain(oA.order.id);
-    expect(activeIds).toContain(oB.order.id);
+    expect(activeIds).toContain(sim1.order.id);
+    expect(activeIds).toContain(sim2.order.id);
+    // Order #3 remains untouched in pending state until accepted or rejected
+    expect(
+      dashBothActive.active_orders.find((v) => v.order.id === sim3.order.id)
+        ?.order.status
+    ).toBe('pending_confirmation');
 
     const migration0016 = readFileSync(
       resolve(
@@ -1540,5 +1566,92 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     expect(migration0016).toContain('DROP INDEX IF EXISTS public.idx_orders_one_active_per_retailer');
     expect(migration0016).toContain('accept_order_seller');
     expect(migration0016).toContain('get_seller_dashboard');
+    expect(migration0016).toContain('_place_order_core');
+    expect(migration0016).toContain('v_bag_product_ids');
+  });
+
+  it('allows unlimited different consumers to order the exact same product from one seller until available_qty is exhausted, then reports "Only X left in stock"', async () => {
+    const clock = createClock();
+    const repo = createSeededRepository(new Date(clock.now()).toISOString());
+    const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+
+    // Take Room 204 offline and give Room 101 stock = 10 of Maggi 2-Min Masala
+    await engine.updateRetailerSettings('204', { is_open: false });
+    await engine.updateRetailerStock('101', 'maggi-2-min-masala', 10);
+
+    // 4 different consumers simultaneously order 2 units each of the exact same product (total = 8)
+    const batch = await Promise.all([
+      engine.placeOrder({
+        device_id: 'dev-same-sku-1',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
+      }),
+      engine.placeOrder({
+        device_id: 'dev-same-sku-2',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
+      }),
+      engine.placeOrder({
+        device_id: 'dev-same-sku-3',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
+      }),
+      engine.placeOrder({
+        device_id: 'dev-same-sku-4',
+        delivery_type: 'delivery',
+        consumer_room: '509',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
+      }),
+    ]);
+
+    expect(batch).toHaveLength(4);
+    for (const view of batch) {
+      expect(view.order.retailer_room).toBe('101');
+    }
+    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(2);
+
+    // Catalog still shows Room 101 eligible with 2 left in stock (never blocked as busy)
+    const summary = await engine.getPublicCatalogSummary();
+    const maggiProduct = summary.products.find(
+      (p) => p.id === 'maggi-2-min-masala'
+    );
+    expect(maggiProduct?.available_in_eligible_rooms).toBe(1);
+    expect(maggiProduct?.max_single_room_quantity).toBe(2);
+
+    // Consumer 5 asking for 3 units gets clear item-level "Only 2 left in stock" error (not seller unavailable)
+    await expect(
+      engine.placeOrder({
+        device_id: 'dev-same-sku-5',
+        delivery_type: 'pickup',
+        target_retailer_room: '101',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 3 }],
+      })
+    ).rejects.toMatchObject({
+      code: 'NO_ELIGIBLE_RETAILER',
+      message: expect.stringContaining('Only 2 left in stock'),
+    });
+
+    // Cancelling Consumer 1's pending order releases its 2 units back (2 -> 4), so Consumer 5's 3-unit order now succeeds
+    await engine.cancelOrderByBuyer(batch[0].order.id, 'dev-same-sku-1');
+    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(4);
+
+    const fifthOrder = await engine.placeOrder({
+      device_id: 'dev-same-sku-5',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'maggi-2-min-masala', quantity: 3 }],
+    });
+    expect(fifthOrder.order.retailer_room).toBe('101');
+    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(1);
+
+    const migration0017 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0017_same_product_concurrent_stock_and_expiry.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0017).toContain('DROP INDEX IF EXISTS public.idx_orders_one_active_per_retailer');
+    expect(migration0017).toContain('Only %s left in stock');
+    expect(migration0017).toContain('pending_confirmation');
   });
 });

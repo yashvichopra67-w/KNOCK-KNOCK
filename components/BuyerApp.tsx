@@ -1079,7 +1079,7 @@ export function BuyerApp() {
                               {item.reason === 'insufficient_stock' &&
                               item.max_available_in_any_eligible_room === 0
                                 ? `In bag: ${item.requested_quantity} • Out of stock / reserved by another order`
-                                : `In bag: ${item.requested_quantity} • Available: ${item.max_available_in_any_eligible_room}`}
+                                : `In bag: ${item.requested_quantity} • Only ${item.max_available_in_any_eligible_room} left in stock`}
                             </p>
                           </div>
                           <button
@@ -1194,15 +1194,18 @@ export function BuyerApp() {
           </section>
         )}
 
-        {/* Split-Across-Rooms Notice if user manually picked incompatible items */}
+        {/* Split-Across-Rooms or Quantity Exceeds Available Stock Notice */}
         {bagHasSplitWarning && (
           <section className="rounded-2xl border border-amber-500/60 bg-[var(--hd-amber-soft)] p-3 text-xs text-amber-900 dark:text-amber-200">
             <p className="font-bold">
-              No single room currently holds all items in your bag together
+              {bagItems.length === 1
+                ? `Only ${bagItems[0].product.max_single_room_quantity} left in stock for ${bagItems[0].product.name} in a single room`
+                : 'No single room currently holds all items in your bag together'}
             </p>
             <p className="mt-0.5 text-[11px] opacity-90">
-              Adjust quantities or clear conflicting items so one seller room can
-              fulfill your bag in a single order.
+              {bagItems.length === 1
+                ? 'Reduce your bag quantity to match available unreserved stock.'
+                : 'Adjust quantities or clear conflicting items so one seller room can fulfill your bag in a single order.'}
             </p>
           </section>
         )}
@@ -1331,7 +1334,9 @@ export function BuyerApp() {
                       </h3>
                       <p className="mt-0.5 text-[11px] font-medium text-[var(--hd-text-secondary)]">
                         {available
-                          ? `Max ${maxAllowed} per order`
+                          ? maxAllowed <= 5
+                            ? `Only ${maxAllowed} left in stock`
+                            : `${maxAllowed} left in stock`
                           : 'Currently out of stock'}
                       </p>
                     </div>

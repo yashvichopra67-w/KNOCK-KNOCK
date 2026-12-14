@@ -991,26 +991,30 @@ export class HostelDropEngine {
       .filter((b) => b.max_available_in_any_eligible_room === 0)
       .map((b) => b.product_name)
       .join(', ');
-    const partialStockNames = insufficientItems
-      .filter((b) => b.max_available_in_any_eligible_room > 0)
+    const partialItems = insufficientItems.filter(
+      (b) => b.max_available_in_any_eligible_room > 0
+    );
+    const partialStockNames = partialItems
       .map(
         (b) =>
-          `${b.product_name} (only ${b.max_available_in_any_eligible_room} left)`
+          `${b.product_name} (only ${b.max_available_in_any_eligible_room} left in stock)`
       )
       .join(', ');
 
     let message: string;
-    if (targetRoom) {
-      message = `Room ${targetRoom} is currently offline or lacks unreserved stock for your bag (${blockingNames}).`;
+    if (targetRoom && baseEligible.length === 0) {
+      message = `Room ${targetRoom} is currently offline or unavailable for your bag (${blockingNames}).`;
     } else if (baseEligible.length === 0) {
       message = `No eligible seller room is currently available for your bag (${blockingNames}). Please check item availability or try again shortly.`;
     } else if (insufficientItems.length > 0) {
       if (zeroStockNames && partialStockNames) {
-        message = `Out of stock / reserved by another order: ${zeroStockNames}. Insufficient available stock for: ${partialStockNames}.`;
+        message = `Out of stock / reserved by another order: ${zeroStockNames}. Only limited stock remaining for: ${partialStockNames}.`;
       } else if (zeroStockNames) {
         message = `Out of stock / reserved by another order: ${zeroStockNames}. Remove or try again once pending orders finish.`;
+      } else if (partialItems.length === 1) {
+        message = `Only ${partialItems[0].max_available_in_any_eligible_room} left in stock for ${partialItems[0].product_name}. Adjust quantities to place your order.`;
       } else {
-        message = `Insufficient unreserved stock available: ${partialStockNames}. Adjust quantities to place your order.`;
+        message = `Only limited stock remaining: ${partialStockNames}. Adjust quantities to place your order.`;
       }
     } else {
       message = `No single seller room currently holds all requested quantities together. Item(s) preventing single-room fulfillment: ${blockingNames}. Remove or adjust these item(s) now — you can place a second order once the first completes.`;

@@ -1,14 +1,21 @@
 import { randomInt } from 'node:crypto';
 import {
+  COMMISSION_PER_UNIT_INR,
   DEFAULT_SPIN_REWARD_DESCRIPTION,
   DEFAULT_SPIN_REWARD_TITLE,
   DEFAULT_SPIN_WIN_PROBABILITY_PCT,
+  DELIVERY_FEE_INR,
   MAX_WRONG_SECRET_ATTEMPTS,
+  ORDER_EXPIRY_MS,
   OTP_EXPIRY_MS,
   OTP_MAX_ATTEMPTS,
   OTP_RESEND_COOLDOWN_MS,
+  PENDING_REQUEST_EXPIRY_MS,
+  PICKUP_FEE_INR,
+  RETAILER_HEARTBEAT_TTL_MS,
   ROOM_ID_ALREADY_EXISTS_MESSAGE,
   ROOM_NOT_AVAILABLE_MESSAGE,
+  SECRET_LETTERS,
   SELLER_REFUSAL_FLAG_THRESHOLD,
   SELLER_REFUSAL_FLAG_WINDOW_MS,
   isValidProductCategory,
@@ -28,6 +35,7 @@ import {
 import { EngineError, type EngineErrorCode } from '@/lib/engine/errors';
 import {
   buildAdminAccountDirectory,
+  isRetailerFrozen,
   toPublicRetailerView,
   type AdminRetailerSummary,
   type BuyerNotRespondingResult,
@@ -40,8 +48,10 @@ import type {
   AdminAccountDirectoryEntry,
   AdminReassignRoomInput,
   AdminReassignRoomResult,
+  BagLineInput,
   BuyerOrderView,
   ConsumerDevice,
+  DeliveryType,
   Order,
   OrderItem,
   PhoneOtpChallenge,
@@ -54,6 +64,7 @@ import type {
   RetailerVerificationRequest,
   RewardClaim,
   RewardGiftType,
+  RoutingBlockingItem,
   RoutingDiagnostics,
   SecretLetter,
   SellerOrderView,
@@ -214,11 +225,166 @@ export class SupabaseHostelDropService {
     }
   }
 
+  private async adjustStockCas(
+    retailerRoom: string,
+    productId: string,
+    delta: number
+  ): Promise<{ ok: true; stock: RetailerStock } | { ok: false; available: number }> {
+    const supabase = getSupabaseAdminClient();
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const { data: existing, error: readErr } = await supabase
+        .from('retailer_stock')
+        .select('*')
+        .eq('retailer_room', retailerRoom)
+        .eq('product_id', productId)
+        .maybeSingle();
+      if (readErr) throw new Error(readErr.message);
+
+      if (!existing) {
+        if (delta < 0) {
+          return { ok: false, available: 0 };
+        }
+        const { data: inserted, error: insErr } = await supabase
+          .from('retailer_stock')
+          .insert({
+            retailer_room: retailerRoom,
+            product_id: productId,
+            quantity: delta,
+          })
+          .select('*')
+          .single();
+        if (!insErr && inserted) {
+          return { ok: true, stock: inserted as RetailerStock };
+        }
+        if (insErr && insErr.code !== '23505') {
+          throw new Error(insErr.message);
+        }
+        continue;
+      }
+
+      const currentQty = (existing as RetailerStock).quantity ?? 0;
+      const nextQty = currentQty + delta;
+      if (nextQty < 0) {
+        return { ok: false, available: currentQty };
+      }
+
+      const { data: updated, error: updErr } = await supabase
+        .from('retailer_stock')
+        .update({ quantity: nextQty })
+        .eq('retailer_room', retailerRoom)
+        .eq('product_id', productId)
+        .eq('quantity', currentQty)
+        .select('*')
+        .maybeSingle();
+      if (updErr) throw new Error(updErr.message);
+      if (updated) {
+        return { ok: true, stock: updated as RetailerStock };
+      }
+    }
+    const { data: latest } = await supabase
+      .from('retailer_stock')
+      .select('quantity')
+      .eq('retailer_room', retailerRoom)
+      .eq('product_id', productId)
+      .maybeSingle();
+    return { ok: false, available: Number(latest?.quantity ?? 0) };
+  }
+
+  private isEligibleOpenRetailer(
+    r: Retailer,
+    nowMs: number,
+    options?: {
+      excludedRooms?: Set<string>;
+      consumerRoom?: string | null;
+      deliveryType?: DeliveryType;
+      targetRetailerRoom?: string | null;
+    }
+  ): boolean {
+    if (!r.is_open) return false;
+    if (isRetailerFrozen(r, nowMs)) return false;
+    if (r.closed_until !== null && Date.parse(r.closed_until) > nowMs) return false;
+    if (nowMs - Date.parse(r.last_seen) > RETAILER_HEARTBEAT_TTL_MS) return false;
+    if (options?.excludedRooms?.has(r.room_number)) return false;
+    if (
+      options?.targetRetailerRoom &&
+      r.room_number.trim().toLowerCase() !==
+        options.targetRetailerRoom.trim().toLowerCase()
+    ) {
+      return false;
+    }
+    if (
+      options?.consumerRoom &&
+      r.room_number.trim().toLowerCase() ===
+        options.consumerRoom.trim().toLowerCase()
+    ) {
+      return false;
+    }
+    if (options?.deliveryType === 'delivery' && !r.offers_delivery) {
+      return false;
+    }
+    return true;
+  }
+
   async expireStaleOrders(): Promise<Order[]> {
     const supabase = getSupabaseAdminClient();
-    const { data, error } = await supabase.rpc('expire_stale_orders');
-    if (error) mapRpcError(error);
-    return (data as Order[]) ?? [];
+    const expiredOrders: Order[] = [];
+
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      'expire_stale_orders'
+    );
+    if (!rpcError && Array.isArray(rpcData)) {
+      expiredOrders.push(...(rpcData as Order[]));
+    } else if (
+      rpcError &&
+      rpcError.code !== '42883' &&
+      !rpcError.message.includes('Could not find the function')
+    ) {
+      mapRpcError(rpcError);
+    }
+
+    // Also sweep any pending_confirmation/pending_acceptance/active expired rows directly
+    // so pending reservations always release stock on expiry regardless of RPC version.
+    const nowIso = new Date().toISOString();
+    const { data: staleRows, error: staleErr } = await supabase
+      .from('orders')
+      .select('id')
+      .in('status', ['pending_confirmation', 'pending_acceptance', 'active'])
+      .lte('expires_at', nowIso)
+      .limit(50);
+
+    if (!staleErr && Array.isArray(staleRows) && staleRows.length > 0) {
+      for (const row of staleRows as Array<{ id: string }>) {
+        const { data: transitioned, error: updErr } = await supabase
+          .from('orders')
+          .update({ status: 'expired' })
+          .eq('id', row.id)
+          .in('status', ['pending_confirmation', 'pending_acceptance', 'active'])
+          .lte('expires_at', nowIso)
+          .select('*')
+          .maybeSingle();
+        if (updErr || !transitioned) continue;
+
+        const { data: itemRows } = await supabase
+          .from('order_items')
+          .select('product_id, quantity')
+          .eq('order_id', row.id);
+        for (const item of (itemRows ?? []) as Array<{
+          product_id: string;
+          quantity: number;
+        }>) {
+          if (item.quantity > 0) {
+            await this.adjustStockCas(
+              (transitioned as Order).retailer_room,
+              item.product_id,
+              item.quantity
+            );
+          }
+        }
+        expiredOrders.push(transitioned as Order);
+      }
+    }
+
+    return expiredOrders;
   }
 
   async getPublicCatalogSummary(): Promise<{
@@ -228,26 +394,121 @@ export class SupabaseHostelDropService {
     eligible_sellers_count: number;
     delivery_sellers_count: number;
   }> {
+    await this.expireStaleOrders();
     const supabase = getSupabaseAdminClient();
-    const { data, error } = await supabase.rpc('get_catalog_availability');
-    if (error) mapRpcError(error);
-    const summary = data as {
-      products: CatalogProductView[];
-      listings: StorefrontListing[];
-      online_sellers_count: number;
-      eligible_sellers_count: number;
-      delivery_sellers_count: number;
-    };
+    const nowMs = Date.now();
+
+    const [
+      { data: prodRows, error: prodErr },
+      { data: retailerRows, error: retErr },
+      { data: stockRows, error: stockErr },
+    ] = await Promise.all([
+      supabase
+        .from('products')
+        .select('*')
+        .eq('is_active', true)
+        .eq('is_removed', false),
+      supabase.from('retailers').select('*'),
+      supabase.from('retailer_stock').select('*').gt('quantity', 0),
+    ]);
+
+    if (prodErr) throw new Error(prodErr.message);
+    if (retErr) throw new Error(retErr.message);
+    if (stockErr) throw new Error(stockErr.message);
+
+    const activeProducts = ((prodRows ?? []) as Product[]).map((p) => ({
+      ...p,
+      category: normalizeProductCategory(p.category, p.id || p.name),
+    }));
+    activeProducts.sort((a, b) => {
+      const c = a.category.localeCompare(b.category);
+      return c !== 0 ? c : a.name.localeCompare(b.name);
+    });
+
+    const onlineRooms = ((retailerRows ?? []) as Retailer[]).filter((r) =>
+      this.isEligibleOpenRetailer(r, nowMs)
+    );
+    const onlineRoomMap = new Map(onlineRooms.map((r) => [r.room_number, r]));
+
+    const stockEntryMap = new Map<string, RetailerStock>();
+    for (const s of (stockRows ?? []) as RetailerStock[]) {
+      stockEntryMap.set(`${s.retailer_room}::${s.product_id}`, s);
+    }
+
+    const catalogProducts: CatalogProductView[] = activeProducts.map((product) => {
+      let roomsWithStock = 0;
+      let maxQty = 0;
+      let deliveryAvailable = false;
+
+      for (const room of onlineRoomMap.values()) {
+        if (
+          product.created_by_room &&
+          product.created_by_room !== room.room_number
+        ) {
+          continue;
+        }
+        const qty =
+          stockEntryMap.get(`${room.room_number}::${product.id}`)?.quantity ?? 0;
+        if (qty > 0) {
+          roomsWithStock += 1;
+          if (qty > maxQty) maxQty = qty;
+          if (room.offers_delivery) deliveryAvailable = true;
+        }
+      }
+
+      return {
+        ...product,
+        available_in_eligible_rooms: roomsWithStock,
+        max_single_room_quantity: maxQty,
+        delivery_available: deliveryAvailable,
+      };
+    });
+
+    const listings: StorefrontListing[] = [];
+    for (const product of activeProducts) {
+      for (const room of onlineRooms) {
+        if (
+          product.created_by_room &&
+          product.created_by_room !== room.room_number
+        ) {
+          continue;
+        }
+        const stockEntry = stockEntryMap.get(`${room.room_number}::${product.id}`);
+        const qty = stockEntry?.quantity ?? 0;
+        if (qty <= 0) continue;
+
+        listings.push({
+          listing_id: `${room.room_number}::${product.id}`,
+          retailer_room: room.room_number,
+          seller_name: room.seller_name,
+          offers_delivery: room.offers_delivery,
+          is_busy: false,
+          product_id: product.id,
+          name: product.name,
+          category: product.category,
+          price_inr: stockEntry?.price_inr ?? product.uniform_price_inr,
+          image_url: stockEntry?.image_url?.trim() || product.image_url,
+          icon_key: product.icon_key,
+          quantity: qty,
+          created_by_room: product.created_by_room ?? null,
+        });
+      }
+    }
+
+    listings.sort((a, b) => {
+      const catCmp = a.category.localeCompare(b.category);
+      if (catCmp !== 0) return catCmp;
+      const nameCmp = a.name.localeCompare(b.name);
+      if (nameCmp !== 0) return nameCmp;
+      return a.retailer_room.localeCompare(b.retailer_room);
+    });
+
     return {
-      ...summary,
-      products: (summary.products ?? []).map((p) => ({
-        ...p,
-        category: normalizeProductCategory(p.category, p.id || p.name),
-      })),
-      listings: (summary.listings ?? []).map((l) => ({
-        ...l,
-        category: normalizeProductCategory(l.category, l.product_id || l.name),
-      })),
+      products: catalogProducts,
+      listings,
+      online_sellers_count: onlineRooms.length,
+      eligible_sellers_count: onlineRooms.length,
+      delivery_sellers_count: onlineRooms.filter((r) => r.offers_delivery).length,
     };
   }
 
@@ -887,6 +1148,427 @@ export class SupabaseHostelDropService {
     return data as SpinRewardClaim;
   }
 
+  private async ensureConsumerDevice(deviceId: string): Promise<ConsumerDevice> {
+    const supabase = getSupabaseAdminClient();
+    const { data: existing, error: selErr } = await supabase
+      .from('consumer_devices')
+      .select('*')
+      .eq('device_id', deviceId)
+      .maybeSingle();
+    if (selErr) throw new Error(selErr.message);
+    if (existing) return existing as ConsumerDevice;
+
+    const { data: inserted, error: insErr } = await supabase
+      .from('consumer_devices')
+      .insert({ device_id: deviceId })
+      .select('*')
+      .single();
+    if (!insErr && inserted) return inserted as ConsumerDevice;
+    if (insErr && insErr.code === '23505') {
+      const { data: raced, error: rErr } = await supabase
+        .from('consumer_devices')
+        .select('*')
+        .eq('device_id', deviceId)
+        .single();
+      if (rErr) throw new Error(rErr.message);
+      return raced as ConsumerDevice;
+    }
+    throw new Error(insErr?.message ?? 'Failed to initialize consumer device.');
+  }
+
+  private async placeOrderDirect(input: PlaceOrderInput): Promise<BuyerOrderView> {
+    const supabase = getSupabaseAdminClient();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    await this.expireStaleOrders();
+
+    const cleanDeviceId = input.device_id.trim();
+    if (!cleanDeviceId) {
+      throw new EngineError('INVALID_INPUT', 'device_id is required.');
+    }
+
+    const normConsumerRoom = input.consumer_room?.trim()
+      ? normalizeRoomNumber(input.consumer_room)
+      : null;
+    if (input.delivery_type === 'delivery' && !normConsumerRoom) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'consumer_room is required when delivery_type is delivery.'
+      );
+    }
+
+    if (!Array.isArray(input.items) || input.items.length === 0) {
+      throw new EngineError('INVALID_INPUT', 'Bag must contain at least one item.');
+    }
+
+    const merged = new Map<string, number>();
+    for (const line of input.items as BagLineInput[]) {
+      const pid = typeof line.product_id === 'string' ? line.product_id.trim() : '';
+      if (!pid || !Number.isInteger(line.quantity) || line.quantity <= 0) {
+        throw new EngineError(
+          'INVALID_INPUT',
+          'Each bag item must have a valid product_id and positive integer quantity.'
+        );
+      }
+      merged.set(pid, (merged.get(pid) ?? 0) + line.quantity);
+    }
+
+    const consumer = await this.ensureConsumerDevice(cleanDeviceId);
+    if (consumer.is_blocked) {
+      throw new EngineError(
+        'CONSUMER_FROZEN',
+        consumer.blocked_reason?.trim()
+          ? `Account blocked by Admin: ${consumer.blocked_reason}`
+          : 'Your buyer account has been blocked by Admin.'
+      );
+    }
+    if (consumer.frozen_until && Date.parse(consumer.frozen_until) > nowMs) {
+      throw new EngineError(
+        'CONSUMER_FROZEN',
+        `Your device is temporarily frozen until ${consumer.frozen_until} due to repeated cancellations.`
+      );
+    }
+
+    const { data: openOrdersForDevice, error: openDevErr } = await supabase
+      .from('orders')
+      .select('id')
+      .eq('device_id', consumer.device_id)
+      .in('status', ['pending_confirmation', 'pending_acceptance', 'active'])
+      .limit(1);
+    if (openDevErr) throw new Error(openDevErr.message);
+    if (openOrdersForDevice && openOrdersForDevice.length > 0) {
+      throw new EngineError(
+        'ACTIVE_ORDER_EXISTS',
+        'You already have an active order in progress. Complete or cancel it before placing another.'
+      );
+    }
+
+    const productIds = Array.from(merged.keys()).sort((a, b) =>
+      a.localeCompare(b)
+    );
+    const { data: prodRows, error: prodErr } = await supabase
+      .from('products')
+      .select('*')
+      .in('id', productIds);
+    if (prodErr) throw new Error(prodErr.message);
+
+    const productById = new Map<string, Product>();
+    for (const p of (prodRows ?? []) as Product[]) {
+      productById.set(p.id, p);
+    }
+
+    const bagLines: Array<{ product: Product; quantity: number }> = [];
+    for (const pid of productIds) {
+      const product = productById.get(pid);
+      if (!product || product.is_removed) {
+        throw new EngineError(
+          'PRODUCT_NOT_FOUND',
+          `Product '${pid}' does not exist.`
+        );
+      }
+      if (!product.is_active) {
+        throw new EngineError(
+          'PRODUCT_INACTIVE',
+          `Product '${product.name}' is currently inactive.`
+        );
+      }
+      bagLines.push({ product, quantity: merged.get(pid)! });
+    }
+
+    const excludedSet = new Set(
+      (input.excluded_rooms ?? []).map((r) => r.trim()).filter(Boolean)
+    );
+    const targetRoom = input.target_retailer_room?.trim() || null;
+
+    const triedRaceRooms = new Set<string>();
+    for (let raceRound = 0; raceRound < 3; raceRound += 1) {
+      const [{ data: retailerRows, error: retErr }, { data: stockRows, error: stErr }] =
+        await Promise.all([
+          supabase.from('retailers').select('*'),
+          supabase.from('retailer_stock').select('*').in('product_id', productIds),
+        ]);
+      if (retErr) throw new Error(retErr.message);
+      if (stErr) throw new Error(stErr.message);
+
+      const stockEntryMap = new Map<string, RetailerStock>();
+      for (const s of (stockRows ?? []) as RetailerStock[]) {
+        stockEntryMap.set(`${s.retailer_room}::${s.product_id}`, s);
+      }
+
+      const roundExcluded = new Set<string>([
+        ...excludedSet,
+        ...triedRaceRooms,
+      ]);
+      const baseEligible = ((retailerRows ?? []) as Retailer[]).filter((r) =>
+        this.isEligibleOpenRetailer(r, nowMs, {
+          excludedRooms: roundExcluded,
+          consumerRoom: normConsumerRoom,
+          deliveryType: input.delivery_type,
+          targetRetailerRoom: targetRoom,
+        })
+      );
+
+      const fullyStocked = baseEligible.filter((retailer) =>
+        bagLines.every(
+          (line) =>
+            (stockEntryMap.get(`${retailer.room_number}::${line.product.id}`)
+              ?.quantity ?? 0) >= line.quantity
+        )
+      );
+
+      if (fullyStocked.length === 0) {
+        const maxAvailPerItem = bagLines.map((line) => {
+          let maxAvail = 0;
+          for (const r of baseEligible) {
+            const qty =
+              stockEntryMap.get(`${r.room_number}::${line.product.id}`)
+                ?.quantity ?? 0;
+            if (qty > maxAvail) maxAvail = qty;
+          }
+          return { line, maxAvail };
+        });
+
+        const insufficientItems: RoutingBlockingItem[] = maxAvailPerItem
+          .filter((entry) => entry.maxAvail < entry.line.quantity)
+          .map((entry) => ({
+            product_id: entry.line.product.id,
+            product_name: entry.line.product.name,
+            requested_quantity: entry.line.quantity,
+            max_available_in_any_eligible_room: entry.maxAvail,
+            reason: 'insufficient_stock',
+          }));
+
+        let blockingItems: RoutingBlockingItem[] = insufficientItems;
+        if (blockingItems.length === 0 && baseEligible.length > 0) {
+          let bestRoom = baseEligible[0];
+          let bestMatchedCount = -1;
+          let bestMatchedQty = -1;
+          for (const room of baseEligible) {
+            let matchedCount = 0;
+            let matchedQty = 0;
+            for (const line of bagLines) {
+              const qty =
+                stockEntryMap.get(`${room.room_number}::${line.product.id}`)
+                  ?.quantity ?? 0;
+              if (qty >= line.quantity) {
+                matchedCount += 1;
+                matchedQty += line.quantity;
+              }
+            }
+            if (
+              matchedCount > bestMatchedCount ||
+              (matchedCount === bestMatchedCount &&
+                matchedQty > bestMatchedQty)
+            ) {
+              bestMatchedCount = matchedCount;
+              bestMatchedQty = matchedQty;
+              bestRoom = room;
+            }
+          }
+          blockingItems = bagLines
+            .filter(
+              (line) =>
+                (stockEntryMap.get(`${bestRoom.room_number}::${line.product.id}`)
+                  ?.quantity ?? 0) < line.quantity
+            )
+            .map((line) => ({
+              product_id: line.product.id,
+              product_name: line.product.name,
+              requested_quantity: line.quantity,
+              max_available_in_any_eligible_room:
+                maxAvailPerItem.find(
+                  (e) => e.line.product.id === line.product.id
+                )?.maxAvail ?? 0,
+              reason: 'split_across_rooms',
+            }));
+        }
+
+        const blockingNames = blockingItems.map((b) => b.product_name).join(', ');
+        const zeroStockNames = insufficientItems
+          .filter((b) => b.max_available_in_any_eligible_room === 0)
+          .map((b) => b.product_name)
+          .join(', ');
+        const partialItems = insufficientItems.filter(
+          (b) => b.max_available_in_any_eligible_room > 0
+        );
+        const partialStockNames = partialItems
+          .map(
+            (b) =>
+              `${b.product_name} (only ${b.max_available_in_any_eligible_room} left in stock)`
+          )
+          .join(', ');
+
+        let message: string;
+        if (targetRoom && baseEligible.length === 0) {
+          message = `Room ${targetRoom} is currently offline or unavailable for your bag (${blockingNames}).`;
+        } else if (baseEligible.length === 0) {
+          message = `No eligible seller room is currently available for your bag (${blockingNames}). Please check item availability or try again shortly.`;
+        } else if (insufficientItems.length > 0) {
+          if (zeroStockNames && partialStockNames) {
+            message = `Out of stock / reserved by another order: ${zeroStockNames}. Only limited stock remaining for: ${partialStockNames}.`;
+          } else if (zeroStockNames) {
+            message = `Out of stock / reserved by another order: ${zeroStockNames}. Remove or try again once pending orders finish.`;
+          } else if (partialItems.length === 1) {
+            message = `Only ${partialItems[0].max_available_in_any_eligible_room} left in stock for ${partialItems[0].product_name}. Adjust quantities to place your order.`;
+          } else {
+            message = `Only limited stock remaining: ${partialStockNames}. Adjust quantities to place your order.`;
+          }
+        } else {
+          message = `No single seller room currently holds all requested quantities together. Item(s) preventing single-room fulfillment: ${blockingNames}. Remove or adjust these item(s) now — you can place a second order once the first completes.`;
+        }
+
+        throw new EngineError('NO_ELIGIBLE_RETAILER', message, {
+          diagnostics: {
+            eligible_rooms_without_stock_count: baseEligible.length,
+            blocking_items: blockingItems,
+            message,
+          },
+        });
+      }
+
+      fullyStocked.sort((a, b) => {
+        const aTime = a.last_assigned_at ? Date.parse(a.last_assigned_at) : -Infinity;
+        const bTime = b.last_assigned_at ? Date.parse(b.last_assigned_at) : -Infinity;
+        if (aTime !== bTime) return aTime - bTime;
+        return a.room_number.localeCompare(b.room_number);
+      });
+      const recentSet = new Set(consumer.recent_seller_rooms ?? []);
+      const outsideRecent = fullyStocked.filter(
+        (r) => !recentSet.has(r.room_number)
+      );
+      const chosen =
+        outsideRecent.length > 0 ? outsideRecent[0] : fullyStocked[0];
+
+      // Atomically decrement each requested product in deterministic product_id order
+      const decremented: Array<{ product_id: string; quantity: number; unit_price: number }> = [];
+      let casFailed = false;
+      for (const line of bagLines) {
+        const cas = await this.adjustStockCas(
+          chosen.room_number,
+          line.product.id,
+          -line.quantity
+        );
+        if (!cas.ok) {
+          casFailed = true;
+          break;
+        }
+        const unitPrice =
+          cas.stock.price_inr ?? line.product.uniform_price_inr;
+        decremented.push({
+          product_id: line.product.id,
+          quantity: line.quantity,
+          unit_price: unitPrice,
+        });
+      }
+
+      if (casFailed) {
+        for (const d of decremented) {
+          await this.adjustStockCas(chosen.room_number, d.product_id, d.quantity);
+        }
+        triedRaceRooms.add(chosen.room_number);
+        continue;
+      }
+
+      const restoreAll = async () => {
+        for (const d of decremented) {
+          await this.adjustStockCas(chosen.room_number, d.product_id, d.quantity);
+        }
+      };
+
+      const subtotalInr = decremented.reduce(
+        (sum, d) => sum + d.unit_price * d.quantity,
+        0
+      );
+      const totalUnits = decremented.reduce((sum, d) => sum + d.quantity, 0);
+      const deliveryFeeInr =
+        input.delivery_type === 'delivery' ? DELIVERY_FEE_INR : PICKUP_FEE_INR;
+      const totalPayableInr = subtotalInr + deliveryFeeInr;
+      const orderId = generateId('ord');
+      const expiresIso = new Date(nowMs + PENDING_REQUEST_EXPIRY_MS).toISOString();
+      const secretLetter =
+        SECRET_LETTERS[randomInt(0, SECRET_LETTERS.length)] ?? 'A';
+
+      const { data: insertedOrder, error: ordErr } = await supabase
+        .from('orders')
+        .insert({
+          id: orderId,
+          device_id: consumer.device_id,
+          retailer_room: chosen.room_number,
+          delivery_type: input.delivery_type,
+          delivery_fee_inr: deliveryFeeInr,
+          consumer_room: normConsumerRoom,
+          subtotal_inr: subtotalInr,
+          total_payable_inr: totalPayableInr,
+          commission_inr: totalUnits * COMMISSION_PER_UNIT_INR,
+          status: 'pending_acceptance',
+          rerouted_from_order_id: input.rerouted_from_order_id ?? null,
+          wrong_attempts: 0,
+          is_flagged: false,
+          created_at: nowIso,
+          expires_at: expiresIso,
+          accepted_at: null,
+          completed_at: null,
+        })
+        .select('*')
+        .single();
+
+      if (ordErr) {
+        await restoreAll();
+        if (ordErr.code === '23505') {
+          mapRpcError(ordErr);
+        }
+        throw new Error(ordErr.message);
+      }
+
+      const itemRowsToInsert = decremented.map((d) => {
+        const line = bagLines.find((b) => b.product.id === d.product_id)!;
+        return {
+          id: generateId('item'),
+          order_id: orderId,
+          product_id: d.product_id,
+          product_name: line.product.name,
+          unit_price_inr: d.unit_price,
+          quantity: d.quantity,
+          line_total_inr: d.unit_price * d.quantity,
+        };
+      });
+
+      const [{ data: insertedItems, error: itemsErr }, { error: secretErr }] =
+        await Promise.all([
+          supabase.from('order_items').insert(itemRowsToInsert).select('*'),
+          supabase
+            .from('order_secrets')
+            .insert({ order_id: orderId, letter: secretLetter }),
+        ]);
+
+      if (itemsErr || secretErr) {
+        await supabase.from('orders').delete().eq('id', orderId);
+        await restoreAll();
+        throw new Error(itemsErr?.message || secretErr?.message || 'Failed to save order details.');
+      }
+
+      await supabase
+        .from('retailers')
+        .update({ last_assigned_at: nowIso })
+        .eq('room_number', chosen.room_number);
+
+      return {
+        order: insertedOrder as Order,
+        items: (insertedItems ?? itemRowsToInsert) as OrderItem[],
+        secret_letter: null,
+        retailer_name: chosen.seller_name,
+        retailer_upi_id: '',
+        retailer_phone: null,
+      };
+    }
+
+    throw new EngineError(
+      'NO_ELIGIBLE_RETAILER',
+      'Concurrent orders depleted available stock. Please try again.'
+    );
+  }
+
   async placeOrder(input: PlaceOrderInput): Promise<BuyerOrderView> {
     const supabase = getSupabaseAdminClient();
     const { data, error } = await supabase.rpc('place_order', {
@@ -898,7 +1580,21 @@ export class SupabaseHostelDropService {
       p_rerouted_from_order_id: input.rerouted_from_order_id ?? null,
       p_target_retailer_room: input.target_retailer_room ?? null,
     });
-    if (error) mapRpcError(error);
+    if (error) {
+      const msg = error.message ?? '';
+      const isNoEligibleOrMissing =
+        msg.startsWith('NO_ELIGIBLE_RETAILER:') ||
+        error.code === '42883' ||
+        msg.includes('Could not find the function');
+      if (isNoEligibleOrMissing) {
+        // Fallback handles legacy Supabase RPCs that still exclude busy retailers
+        // and emits accurate item-level stock diagnostics.
+        const directView = await this.placeOrderDirect(input);
+        this.notifyRetailerRoom(directView.order.retailer_room, 'new_order');
+        return directView;
+      }
+      mapRpcError(error);
+    }
     const view = data as BuyerOrderView;
     this.notifyRetailerRoom(view.order.retailer_room, 'new_order');
     return view;
@@ -913,7 +1609,62 @@ export class SupabaseHostelDropService {
       p_order_id: orderId,
       p_retailer_room: retailerRoom,
     });
-    if (error) mapRpcError(error);
+    if (error) {
+      const msg = error.message ?? '';
+      if (
+        msg.includes('ORDER_NOT_ACTIVE') ||
+        error.code === '42883' ||
+        msg.includes('Could not find the function')
+      ) {
+        await this.expireStaleOrders();
+        const { data: existing, error: readErr } = await supabase
+          .from('orders')
+          .select('*')
+          .eq('id', orderId)
+          .maybeSingle();
+        if (readErr) throw new Error(readErr.message);
+        if (!existing) {
+          throw new EngineError('ORDER_NOT_FOUND', 'Order not found.');
+        }
+        const ord = existing as Order;
+        if (ord.retailer_room !== retailerRoom) {
+          throw new EngineError(
+            'FORBIDDEN',
+            'Order does not belong to this retailer room.'
+          );
+        }
+        if (ord.status === 'expired') {
+          throw new EngineError('ORDER_EXPIRED', 'Order has expired.');
+        }
+        if (
+          ord.status === 'pending_acceptance' ||
+          ord.status === 'pending_confirmation'
+        ) {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const expiresIso = new Date(nowMs + ORDER_EXPIRY_MS).toISOString();
+          const { data: upd, error: updErr } = await supabase
+            .from('orders')
+            .update({
+              status: 'active',
+              accepted_at: nowIso,
+              expires_at: expiresIso,
+            })
+            .eq('id', orderId)
+            .in('status', ['pending_acceptance', 'pending_confirmation'])
+            .select('*')
+            .single();
+          if (updErr) mapRpcError(updErr);
+          await supabase
+            .from('retailers')
+            .update({ last_seen: nowIso })
+            .eq('room_number', retailerRoom);
+          this.notifyRetailerRoom(retailerRoom, 'order_updated');
+          return { order: upd as Order };
+        }
+      }
+      mapRpcError(error);
+    }
     this.notifyRetailerRoom(retailerRoom, 'order_updated');
     return data as { order: Order };
   }
@@ -974,7 +1725,63 @@ export class SupabaseHostelDropService {
       p_actor: 'seller',
       p_actor_id: retailerRoom,
     });
-    if (error) mapRpcError(error);
+    if (error) {
+      const msg = error.message ?? '';
+      if (msg.includes('ORDER_NOT_ACTIVE')) {
+        await this.expireStaleOrders();
+        const { data: existing } = await supabase
+          .from('orders')
+          .select('*')
+          .eq('id', orderId)
+          .maybeSingle();
+        if (existing) {
+          const ord = existing as Order;
+          if (ord.retailer_room !== retailerRoom) {
+            throw new EngineError(
+              'FORBIDDEN',
+              'Order does not belong to this retailer room.'
+            );
+          }
+          if (
+            ord.status === 'pending_acceptance' ||
+            ord.status === 'pending_confirmation'
+          ) {
+            const { data: declined, error: decErr } = await supabase
+              .from('orders')
+              .update({ status: 'refused_seller' })
+              .eq('id', orderId)
+              .in('status', ['pending_acceptance', 'pending_confirmation'])
+              .select('*')
+              .single();
+            if (decErr) mapRpcError(decErr);
+            const { data: itemRows } = await supabase
+              .from('order_items')
+              .select('product_id, quantity')
+              .eq('order_id', orderId);
+            for (const item of (itemRows ?? []) as Array<{
+              product_id: string;
+              quantity: number;
+            }>) {
+              if (item.quantity > 0) {
+                await this.adjustStockCas(
+                  ord.retailer_room,
+                  item.product_id,
+                  item.quantity
+                );
+              }
+            }
+            this.notifyRetailerRoom(retailerRoom, 'order_updated');
+            return {
+              refused_order: declined as Order,
+              rerouted_order: null,
+              routing_diagnostics: null,
+              penalty_applied_inr: 0,
+            };
+          }
+        }
+      }
+      mapRpcError(error);
+    }
     const res = data as RefusalRerouteResult;
     this.notifyRetailerRoom(retailerRoom, 'order_updated');
     if (res.rerouted_order) {

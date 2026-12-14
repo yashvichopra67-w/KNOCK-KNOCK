@@ -208,6 +208,9 @@ export function SellerApp() {
   const [busy, setBusy] = useState(false);
   const [busyOrderIds, setBusyOrderIds] = useState<Record<string, boolean>>({});
   const [popupOrderIds, setPopupOrderIds] = useState<string[]>([]);
+  const [arrivalToasts, setArrivalToasts] = useState<
+    Array<{ id: string; title: string; detail: string; orderIds: string[] }>
+  >([]);
   const [nowMs, setNowMs] = useState(0);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [message, setMessage] = useState<{
@@ -225,8 +228,8 @@ export function SellerApp() {
   const chimeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const chimeTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chimeActiveRef = useRef(false);
-  const seenOrderIdsRef = useRef<Set<string>>(new Set());
-  const seenPendingOrderIdsRef = seenOrderIdsRef;
+  const alertedOrderIdsRef = useRef<Set<string>>(new Set());
+  const dashboardFetchSeqRef = useRef(0);
   const sellerActionOrderIdsRef = useRef<Set<string>>(new Set());
   const expiredRefreshOrderIdsRef = useRef<Set<string>>(new Set());
   const settingsDirtyRef = useRef(false);
@@ -357,11 +360,13 @@ export function SellerApp() {
 
   const loadDashboard = useCallback(
     async (room?: string) => {
+      const fetchSeq = ++dashboardFetchSeqRef.current;
       try {
         const url = room
           ? `/api/seller?room_number=${encodeURIComponent(room)}`
           : '/api/seller';
         const res = await fetch(url, { cache: 'no-store' });
+        if (fetchSeq !== dashboardFetchSeqRef.current) return false;
         if (res.status === 401 || res.status === 403 || res.status === 404) {
           window.localStorage.removeItem(SELLER_ROOM_STORAGE_KEY);
           setLoggedInRoom(null);
@@ -369,12 +374,14 @@ export function SellerApp() {
           setRealtimeConnected(false);
           setDashboard(null);
           setPopupOrderIds([]);
-          seenOrderIdsRef.current = new Set();
+          setArrivalToasts([]);
+          alertedOrderIdsRef.current = new Set();
           stopAlertChime();
           return false;
         }
         if (!res.ok) return false;
         const json: SellerDashboardPayload = await res.json();
+        if (fetchSeq !== dashboardFetchSeqRef.current) return false;
         if (typeof json.server_time === 'string') {
           const parsed = Date.parse(json.server_time);
           if (!Number.isNaN(parsed)) {
@@ -416,14 +423,16 @@ export function SellerApp() {
         const currentPendingIds = new Set(
           pendingOrdersList.map((o) => o.order.id)
         );
-        const prevPendingIds = seenOrderIdsRef.current;
+        const prevPendingIds = alertedOrderIdsRef.current;
 
-        const newlyArrivedPendingIds: string[] = [];
-        for (const pendingId of currentPendingIds) {
-          if (!prevPendingIds.has(pendingId)) {
-            newlyArrivedPendingIds.push(pendingId);
-            expiredRefreshOrderIdsRef.current.delete(pendingId);
-          }
+        const newlyArrivedPendingOrders = pendingOrdersList.filter(
+          (o) => !prevPendingIds.has(o.order.id)
+        );
+        const newlyArrivedPendingIds = newlyArrivedPendingOrders.map(
+          (o) => o.order.id
+        );
+        for (const pendingId of newlyArrivedPendingIds) {
+          expiredRefreshOrderIdsRef.current.delete(pendingId);
         }
 
         const disappearedPendingIds: string[] = [];
@@ -433,7 +442,7 @@ export function SellerApp() {
           }
         }
 
-        seenOrderIdsRef.current = currentPendingIds;
+        alertedOrderIdsRef.current = currentPendingIds;
 
         setPopupOrderIds((prev) => {
           const stillPending = prev.filter((id) => currentPendingIds.has(id));
@@ -445,6 +454,38 @@ export function SellerApp() {
             merged.add(newId);
           }
           return Array.from(merged);
+        });
+
+        setArrivalToasts((prev) => {
+          const activeToasts = prev
+            .map((t) => ({
+              ...t,
+              orderIds: t.orderIds.filter((id) => currentPendingIds.has(id)),
+            }))
+            .filter((t) => t.orderIds.length > 0);
+          if (newlyArrivedPendingOrders.length === 0) {
+            return activeToasts;
+          }
+          const count = newlyArrivedPendingOrders.length;
+          const summaryIds = newlyArrivedPendingOrders
+            .map((o) => `#${o.order.id.slice(-6)}`)
+            .join(', ');
+          const summaryItems = newlyArrivedPendingOrders
+            .map(
+              (o) =>
+                `#${o.order.id.slice(-6)} (${o.order.delivery_type === 'delivery' ? `Room ${o.order.consumer_room}` : 'Pickup'}, ₹${o.order.total_payable_inr})`
+            )
+            .join(' • ');
+          const newToast = {
+            id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            title:
+              count > 1
+                ? `${count} new orders arrived simultaneously!`
+                : `New incoming order ${summaryIds}`,
+            detail: summaryItems,
+            orderIds: newlyArrivedPendingIds,
+          };
+          return [...activeToasts, newToast].slice(-5);
         });
 
         if (newlyArrivedPendingIds.length > 0) {
@@ -626,7 +667,7 @@ export function SellerApp() {
     };
   }, [loggedInRoom, realtimeToken, loadDashboard, fetchRealtimeToken]);
 
-  // Fallback poll (fast 1.5s while a 5-min pending request is open; 3s/6s otherwise)
+  // Fast fallback poll (1.5s while pending requests exist; 2s otherwise) alongside Realtime
   const openOrders =
     dashboard?.active_orders ??
     (dashboard?.active_order ? [dashboard.active_order] : []);
@@ -635,16 +676,12 @@ export function SellerApp() {
   );
   useEffect(() => {
     if (!loggedInRoom) return;
-    const intervalMs = hasPendingOrder
-      ? 1_500
-      : realtimeConnected
-        ? 6_000
-        : 3_000;
+    const intervalMs = hasPendingOrder ? 1_500 : 2_000;
     const poll = setInterval(() => {
       void loadDashboard(loggedInRoom);
     }, intervalMs);
     return () => clearInterval(poll);
-  }, [loggedInRoom, hasPendingOrder, realtimeConnected, loadDashboard]);
+  }, [loggedInRoom, hasPendingOrder, loadDashboard]);
 
   // Automatic last_seen heartbeat every 60 seconds while open
   const isOpen = dashboard?.retailer.is_open ?? false;
@@ -754,7 +791,8 @@ export function SellerApp() {
       setSaveFeedbacks({});
       setBusyOrderIds({});
       setPopupOrderIds([]);
-      seenOrderIdsRef.current = new Set();
+      setArrivalToasts([]);
+      alertedOrderIdsRef.current = new Set();
       sellerActionOrderIdsRef.current = new Set();
       expiredRefreshOrderIdsRef.current = new Set();
       await loadDashboard(room);
@@ -868,7 +906,8 @@ export function SellerApp() {
       setSaveFeedbacks({});
       setBusyOrderIds({});
       setPopupOrderIds([]);
-      seenOrderIdsRef.current = new Set();
+      setArrivalToasts([]);
+      alertedOrderIdsRef.current = new Set();
       sellerActionOrderIdsRef.current = new Set();
       expiredRefreshOrderIdsRef.current = new Set();
       setMessage({
@@ -915,7 +954,9 @@ export function SellerApp() {
     settingsDirtyRef.current = false;
     setSaveFeedbacks({});
     setBusyOrderIds({});
-    seenPendingOrderIdsRef.current = new Set();
+    setPopupOrderIds([]);
+    setArrivalToasts([]);
+    alertedOrderIdsRef.current = new Set();
     sellerActionOrderIdsRef.current = new Set();
     expiredRefreshOrderIdsRef.current = new Set();
     if (options?.closeStore && prevRoom) {
@@ -1389,6 +1430,14 @@ export function SellerApp() {
     if (!loggedInRoom || !targetOrderId) return;
     sellerActionOrderIdsRef.current.add(targetOrderId);
     setPopupOrderIds((prev) => prev.filter((id) => id !== targetOrderId));
+    setArrivalToasts((prev) =>
+      prev
+        .map((t) => ({
+          ...t,
+          orderIds: t.orderIds.filter((id) => id !== targetOrderId),
+        }))
+        .filter((t) => t.orderIds.length > 0)
+    );
     const hasOtherPending =
       (dashboard?.active_orders ?? []).filter(
         (o) => isPendingOrderStatus(o.order.status) && o.order.id !== targetOrderId
@@ -1497,6 +1546,14 @@ export function SellerApp() {
     sellerActionOrderIdsRef.current.add(targetOrderId);
     if (wasPending) {
       setPopupOrderIds((prev) => prev.filter((id) => id !== targetOrderId));
+      setArrivalToasts((prev) =>
+        prev
+          .map((t) => ({
+            ...t,
+            orderIds: t.orderIds.filter((id) => id !== targetOrderId),
+          }))
+          .filter((t) => t.orderIds.length > 0)
+      );
     }
     const hasOtherPending =
       (dashboard?.active_orders ?? []).filter(
@@ -1798,7 +1855,7 @@ export function SellerApp() {
                         onClick={() => void handleAcceptOrder(pendingView.order.id)}
                         className="rounded-lg bg-[#0C831F] px-2.5 py-1 text-xs font-extrabold text-white transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                       >
-                        {isOrderBusy ? 'Working...' : 'Accept'}
+                        {isOrderBusy ? 'Working...' : 'Accept Order'}
                       </button>
                       <button
                         type="button"
@@ -1808,7 +1865,7 @@ export function SellerApp() {
                         }
                         className="rounded-lg border border-red-400/80 bg-white px-2.5 py-1 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:bg-[#0B1120] dark:text-red-300"
                       >
-                        Reject
+                        Reject Order
                       </button>
                     </div>
                   </div>
@@ -2530,11 +2587,401 @@ export function SellerApp() {
                   </button>
                 </div>
 
-                {/* Editable Store Profile, Room Details & Payout Settings */}
+                {/* Stacked Simultaneous Order Arrival Toast Cards */}
+                {arrivalToasts.length > 0 && (
+                  <div
+                    role="region"
+                    aria-label="New Order Arrival Toasts"
+                    className="mt-3 space-y-2"
+                  >
+                    {arrivalToasts.map((toast) => (
+                      <div
+                        key={toast.id}
+                        role="status"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-amber-500 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs shadow-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-black text-amber-900 dark:text-amber-200">
+                            🔔 {toast.title}
+                          </p>
+                          <p className="truncate text-[11px] font-semibold text-[var(--hd-text-secondary)]">
+                            {toast.detail}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setArrivalToasts((prev) =>
+                              prev.filter((t) => t.id !== toast.id)
+                            )
+                          }
+                          className="shrink-0 rounded-lg border border-amber-600/30 bg-[var(--hd-surface)] px-2 py-1 text-[10px] font-bold text-[var(--hd-text-secondary)]"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {message && (
+              <section
+                className={`rounded-2xl border p-3 text-xs font-semibold ${
+                  message.type === 'error'
+                    ? 'border-red-400/60 bg-[var(--hd-danger-soft)] text-red-800 dark:text-red-200'
+                    : message.type === 'success'
+                      ? 'border-emerald-400/60 bg-[var(--hd-success-soft)] text-emerald-900 dark:text-cyan-200'
+                      : 'border-[var(--hd-border)] bg-[var(--hd-surface)]'
+                }`}
+              >
+                {message.text}
+              </section>
+            )}
+
+            {/* Multi-Order Queue: Incoming Order Requests alongside Active Orders In Progress */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-start">
+              {/* Left: Scrollable Incoming Order Requests Queue */}
+              <section
+                id="incoming-requests-queue"
+                aria-label="Incoming Order Requests"
+                className={`rounded-2xl border p-4 shadow-xs ${
+                  pendingOrders.length > 0
+                    ? 'border-amber-500/80 bg-[var(--hd-surface)]'
+                    : 'border-[var(--hd-border)] bg-[var(--hd-surface)]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-black">
+                      Incoming Requests ({pendingOrders.length})
+                    </h2>
+                    <span className="sr-only">Incoming Order Requests</span>
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
+                        pendingOrders.length > 0
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
+                      }`}
+                    >
+                      {pendingOrders.length} Pending
+                    </span>
+                  </div>
+                  {chimeActive && (
+                    <button
+                      type="button"
+                      onClick={stopAlertChime}
+                      className="animate-pulse rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-black text-white"
+                    >
+                      🔔 Stop Beep ({chimeSecondsLeft}s)
+                    </button>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
+                  All incoming requests arrive here simultaneously — even while
+                  you are fulfilling active orders.
+                </p>
+
+                {pendingOrders.length === 0 ? (
+                  <div className="mt-3 rounded-xl border border-dashed border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/40 p-4 text-center text-xs text-[var(--hd-text-secondary)]">
+                    {retailer?.is_open
+                      ? 'No pending order requests right now. New requests trigger a 15s alert chime.'
+                      : 'Store is closed. Toggle STORE: OPEN above to receive incoming requests.'}
+                  </div>
+                ) : (
+                  <div className="mt-3 max-h-[36rem] space-y-3 overflow-y-auto pr-1">
+                    {pendingOrders.map((pendingView, idx) => {
+                      const pendingExpiresInSec =
+                        getPendingExpiresInSec(pendingView);
+                      const isOrderBusy = Boolean(
+                        busyOrderIds[pendingView.order.id]
+                      );
+                      const isUrgent = pendingExpiresInSec <= 60;
+                      return (
+                        <article
+                          key={pendingView.order.id}
+                          role="alert"
+                          onClick={() => {
+                            if (chimeActive) stopAlertChime();
+                          }}
+                          className="cursor-pointer rounded-2xl border-2 border-amber-500 bg-[var(--hd-amber-soft)] p-3.5 shadow-sm"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="inline-flex items-center rounded-full bg-amber-600 px-2 py-0.5 text-[10px] font-black uppercase text-white">
+                                  Request #{idx + 1} • 5m Window
+                                </span>
+                                <span className="font-mono text-[10px] font-bold text-[var(--hd-text-secondary)]">
+                                  #{pendingView.order.id.slice(-6)}
+                                </span>
+                                <span className="text-[10px] font-semibold text-[var(--hd-text-secondary)]">
+                                  {formatISTTime(pendingView.order.created_at)}
+                                </span>
+                              </div>
+                              <p className="mt-1.5 text-xs font-extrabold uppercase text-[var(--hd-text)]">
+                                {pendingView.order.delivery_type === 'delivery'
+                                  ? `Room-to-Room Service (Room ${pendingView.order.consumer_room})`
+                                  : 'Self-Pickup at Your Room'}
+                              </p>
+                            </div>
+                            <div className="text-right">
+                              <p
+                                className={`text-[11px] font-bold ${
+                                  isUrgent
+                                    ? 'text-red-700 dark:text-red-300'
+                                    : 'text-amber-900 dark:text-amber-300'
+                                }`}
+                              >
+                                Respond in{' '}
+                                <span className="font-mono font-black">
+                                  {formatCountdown(pendingExpiresInSec)}
+                                </span>
+                              </p>
+                              <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
+                                Commission: ₹{pendingView.order.commission_inr}
+                              </p>
+                              <p className="text-lg font-black">
+                                Collect ₹{pendingView.order.total_payable_inr}
+                              </p>
+                            </div>
+                          </div>
+
+                          <ul className="mt-2.5 divide-y divide-[var(--hd-border)] rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)]/85 px-3 text-xs">
+                            {pendingView.items.map((item) => (
+                              <li
+                                key={item.id}
+                                className="flex items-center justify-between py-1.5"
+                              >
+                                <span className="font-semibold">
+                                  {item.product_name} × {item.quantity}
+                                </span>
+                                <span className="font-bold">
+                                  ₹{item.line_total_inr}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+
+                          <div
+                            className="mt-3 grid grid-cols-2 gap-2"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              disabled={isOrderBusy}
+                              onClick={() =>
+                                void handleAcceptOrder(pendingView.order.id)
+                              }
+                              className="rounded-xl bg-[#0C831F] px-3 py-2.5 text-xs font-extrabold text-white shadow-sm transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                            >
+                              {isOrderBusy ? 'Working...' : 'Accept Order'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isOrderBusy}
+                              onClick={() =>
+                                void handleRefuseOrder(
+                                  pendingView.order.id,
+                                  true
+                                )
+                              }
+                              className="rounded-xl border border-red-400/70 bg-[var(--hd-surface)] px-3 py-2.5 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:text-red-300"
+                            >
+                              Reject Order
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Right: Active Orders In Progress List */}
+              <section
+                id="active-orders-in-progress"
+                aria-label="Active Orders In Progress"
+                className={`rounded-2xl border p-4 shadow-xs ${
+                  acceptedOrders.length > 0
+                    ? 'border-[#0C831F]/60 bg-[var(--hd-surface)] dark:border-[#06B6D4]/60'
+                    : 'border-[var(--hd-border)] bg-[var(--hd-surface)]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-black">
+                      Active Orders In Progress ({acceptedOrders.length})
+                    </h2>
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
+                        acceptedOrders.length > 0
+                          ? 'bg-[#0C831F] text-white dark:bg-[#06B6D4] dark:text-[#0B1120]'
+                          : 'bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
+                      }`}
+                    >
+                      {acceptedOrders.length} Active
+                    </span>
+                  </div>
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
+                  Each accepted order runs independently with its own 20-minute
+                  timer &amp; handover code.
+                </p>
+
+                {acceptedOrders.length === 0 ? (
+                  <div className="mt-3 rounded-xl border border-dashed border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/40 p-4 text-center text-xs text-[var(--hd-text-secondary)]">
+                    No active orders in progress for Room {loggedInRoom} right
+                    now.
+                  </div>
+                ) : (
+                  <div className="mt-3 max-h-[36rem] space-y-3 overflow-y-auto pr-1">
+                    {acceptedOrders.map((activeView, idx) => {
+                      const activeOrderExpiresInSec =
+                        getActiveOrderExpiresInSec(activeView);
+                      const buyerReceivedRemainingSec =
+                        getBuyerReceivedRemainingSec(activeView);
+                      const isOrderBusy = Boolean(
+                        busyOrderIds[activeView.order.id]
+                      );
+                      return (
+                        <article
+                          key={activeView.order.id}
+                          className="rounded-2xl border-2 border-[#0C831F] bg-[var(--hd-surface)] p-3.5 shadow-sm dark:border-[#06B6D4]"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="inline-flex items-center rounded-full bg-[#0C831F] px-2 py-0.5 text-[10px] font-extrabold uppercase text-white dark:bg-[#06B6D4] dark:text-[#0B1120]">
+                                  Order #{idx + 1} • Confirmed Active
+                                </span>
+                                <span className="font-mono text-[10px] font-bold text-[var(--hd-text-secondary)]">
+                                  #{activeView.order.id.slice(-6)}
+                                </span>
+                              </div>
+                              <p className="mt-1.5 text-xs font-extrabold uppercase text-[var(--hd-text)]">
+                                {activeView.order.delivery_type === 'delivery'
+                                  ? `Room-to-Room Service (Deliver to Room ${activeView.order.consumer_room})`
+                                  : 'Self-Pickup at Your Room'}
+                              </p>
+                              {activeView.order.delivery_type === 'delivery' && (
+                                <p className="mt-0.5 text-[11px] font-semibold text-[#0C831F] dark:text-[#06B6D4]">
+                                  WhatsApp handoff active on buyer screen for Room{' '}
+                                  {activeView.order.consumer_room}
+                                </p>
+                              )}
+                            </div>
+                            <div className="text-right">
+                              <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
+                                20m Expiry:{' '}
+                                <span className="font-mono font-black text-[var(--hd-text)]">
+                                  {formatCountdown(activeOrderExpiresInSec)}
+                                </span>
+                              </p>
+                              <p className="text-[10px] font-semibold text-[var(--hd-text-secondary)]">
+                                {buyerReceivedRemainingSec > 0 ? (
+                                  <>
+                                    3m &quot;I received it&quot; in{' '}
+                                    <span className="font-mono font-bold">
+                                      {formatCountdown(
+                                        buyerReceivedRemainingSec
+                                      )}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-[#0C831F] dark:text-[#06B6D4]">
+                                    Buyer &quot;I received it&quot; unlocked (3m+)
+                                  </span>
+                                )}
+                              </p>
+                              <p className="text-lg font-black">
+                                Collect ₹{activeView.order.total_payable_inr}
+                              </p>
+                            </div>
+                          </div>
+
+                          <ul className="mt-2.5 divide-y divide-[var(--hd-border)] border-y border-[var(--hd-border)] text-xs">
+                            {activeView.items.map((item) => (
+                              <li
+                                key={item.id}
+                                className="flex items-center justify-between py-1.5"
+                              >
+                                <span className="font-semibold">
+                                  {item.product_name} × {item.quantity}
+                                </span>
+                                <span className="font-bold">
+                                  ₹{item.line_total_inr}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+
+                          {activeView.keypad_locked && (
+                            <div
+                              role="alert"
+                              className="mt-2.5 rounded-xl border-2 border-red-500 bg-[var(--hd-danger-soft)] p-2.5 text-xs font-bold text-red-800 dark:text-red-200"
+                            >
+                              KEYPAD LOCKED (2 Wrong Taps): This order is
+                              flagged for admin review. Ask the buyer to wait or
+                              contact Admin.
+                            </div>
+                          )}
+
+                          <p className="mt-2.5 text-xs font-bold text-[var(--hd-text-secondary)]">
+                            Ask buyer for verification letter (wrong taps:{' '}
+                            {activeView.order.wrong_attempts}/2):
+                          </p>
+
+                          <div className="mt-2 grid grid-cols-4 gap-2">
+                            {LETTERS.map((letter) => (
+                              <button
+                                key={letter}
+                                type="button"
+                                disabled={
+                                  isOrderBusy || activeView.keypad_locked
+                                }
+                                onClick={() =>
+                                  void handleVerifyLetter(
+                                    activeView.order.id,
+                                    letter,
+                                    activeView.order.commission_inr
+                                  )
+                                }
+                                className="h-12 rounded-2xl border-2 border-[var(--hd-border)] bg-[var(--hd-surface-muted)] text-xl font-black transition hover:border-[#0C831F] hover:bg-[#0C831F] hover:text-white active:scale-95 disabled:opacity-40 dark:hover:border-[#06B6D4] dark:hover:bg-[#06B6D4] dark:hover:text-[#0B1120]"
+                              >
+                                {letter}
+                              </button>
+                            ))}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isOrderBusy}
+                            onClick={() =>
+                              void handleRefuseOrder(activeView.order.id, false)
+                            }
+                            className="mt-2.5 w-full rounded-xl border border-red-400/70 bg-[var(--hd-danger-soft)] px-3 py-2 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:text-red-300"
+                          >
+                            Can&apos;t fulfil / Out of Stock (₹
+                            {RETAILER_OUT_OF_STOCK_PENALTY_INR} penalty, zeroes
+                            stock &amp; reroutes)
+                          </button>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {/* Editable Store Profile, Room Details & Payout Settings */}
+            {retailer && (
+              <section className="rounded-2xl border border-[var(--hd-border)] bg-[var(--hd-surface)] p-4 shadow-xs">
                 {!retailer.upi_id.trim() && (
                   <div
                     role="alert"
-                    className="mt-3 rounded-xl border border-amber-500/60 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-bold text-amber-900 dark:text-amber-200"
+                    className="mb-3 rounded-xl border border-amber-500/60 bg-[var(--hd-amber-soft)] px-3 py-2 text-xs font-bold text-amber-900 dark:text-amber-200"
                   >
                     First-Access Setup: Add your UPI ID below so buyers can pay
                     you after you accept orders.
@@ -2542,7 +2989,7 @@ export function SellerApp() {
                 )}
                 <form
                   onSubmit={handleSaveSettingsForm}
-                  className="mt-3 space-y-2.5 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/40 p-3"
+                  className="space-y-2.5 rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/40 p-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-black uppercase tracking-wider text-[var(--hd-text-secondary)]">
@@ -2734,354 +3181,6 @@ export function SellerApp() {
                 </div>
               </section>
             )}
-
-            {message && (
-              <section
-                className={`rounded-2xl border p-3 text-xs font-semibold ${
-                  message.type === 'error'
-                    ? 'border-red-400/60 bg-[var(--hd-danger-soft)] text-red-800 dark:text-red-200'
-                    : message.type === 'success'
-                      ? 'border-emerald-400/60 bg-[var(--hd-success-soft)] text-emerald-900 dark:text-cyan-200'
-                      : 'border-[var(--hd-border)] bg-[var(--hd-surface)]'
-                }`}
-              >
-                {message.text}
-              </section>
-            )}
-
-            {/* Multi-Order Queue: Incoming Order Requests alongside Active Orders In Progress */}
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-start">
-              {/* Left: Scrollable Incoming Order Requests Queue */}
-              <section
-                id="incoming-requests-queue"
-                aria-label="Incoming Order Requests"
-                className={`rounded-2xl border p-4 shadow-xs ${
-                  pendingOrders.length > 0
-                    ? 'border-amber-500/80 bg-[var(--hd-surface)]'
-                    : 'border-[var(--hd-border)] bg-[var(--hd-surface)]'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-black">
-                      Incoming Order Requests
-                    </h2>
-                    <span
-                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
-                        pendingOrders.length > 0
-                          ? 'bg-amber-600 text-white'
-                          : 'bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
-                      }`}
-                    >
-                      {pendingOrders.length} Pending
-                    </span>
-                  </div>
-                  {chimeActive && (
-                    <button
-                      type="button"
-                      onClick={stopAlertChime}
-                      className="animate-pulse rounded-full bg-red-600 px-2.5 py-0.5 text-[10px] font-black text-white"
-                    >
-                      🔔 Stop Beep ({chimeSecondsLeft}s)
-                    </button>
-                  )}
-                </div>
-                <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
-                  All incoming requests arrive here simultaneously — even while
-                  you are fulfilling active orders.
-                </p>
-
-                {pendingOrders.length === 0 ? (
-                  <div className="mt-3 rounded-xl border border-dashed border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/40 p-4 text-center text-xs text-[var(--hd-text-secondary)]">
-                    {retailer?.is_open
-                      ? 'No pending order requests right now. New requests trigger a 15s alert chime.'
-                      : 'Store is closed. Toggle STORE: OPEN above to receive incoming requests.'}
-                  </div>
-                ) : (
-                  <div className="mt-3 max-h-[36rem] space-y-3 overflow-y-auto pr-1">
-                    {pendingOrders.map((pendingView, idx) => {
-                      const pendingExpiresInSec =
-                        getPendingExpiresInSec(pendingView);
-                      const isOrderBusy = Boolean(
-                        busyOrderIds[pendingView.order.id]
-                      );
-                      const isUrgent = pendingExpiresInSec <= 60;
-                      return (
-                        <article
-                          key={pendingView.order.id}
-                          role="alert"
-                          onClick={() => {
-                            if (chimeActive) stopAlertChime();
-                          }}
-                          className="cursor-pointer rounded-2xl border-2 border-amber-500 bg-[var(--hd-amber-soft)] p-3.5 shadow-sm"
-                        >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="inline-flex items-center rounded-full bg-amber-600 px-2 py-0.5 text-[10px] font-black uppercase text-white">
-                                  Request #{idx + 1} • 5m Window
-                                </span>
-                                <span className="font-mono text-[10px] font-bold text-[var(--hd-text-secondary)]">
-                                  #{pendingView.order.id.slice(-6)}
-                                </span>
-                                <span className="text-[10px] font-semibold text-[var(--hd-text-secondary)]">
-                                  {formatISTTime(pendingView.order.created_at)}
-                                </span>
-                              </div>
-                              <p className="mt-1.5 text-xs font-extrabold uppercase text-[var(--hd-text)]">
-                                {pendingView.order.delivery_type === 'delivery'
-                                  ? `Room-to-Room (Room ${pendingView.order.consumer_room})`
-                                  : 'Self-Pickup at Your Room'}
-                              </p>
-                            </div>
-                            <div className="text-right">
-                              <p
-                                className={`text-[11px] font-bold ${
-                                  isUrgent
-                                    ? 'text-red-700 dark:text-red-300'
-                                    : 'text-amber-900 dark:text-amber-300'
-                                }`}
-                              >
-                                Respond in{' '}
-                                <span className="font-mono font-black">
-                                  {formatCountdown(pendingExpiresInSec)}
-                                </span>
-                              </p>
-                              <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
-                                Commission: ₹{pendingView.order.commission_inr}
-                              </p>
-                              <p className="text-lg font-black">
-                                Collect ₹{pendingView.order.total_payable_inr}
-                              </p>
-                            </div>
-                          </div>
-
-                          <ul className="mt-2.5 divide-y divide-[var(--hd-border)] rounded-xl border border-[var(--hd-border)] bg-[var(--hd-surface)]/85 px-3 text-xs">
-                            {pendingView.items.map((item) => (
-                              <li
-                                key={item.id}
-                                className="flex items-center justify-between py-1.5"
-                              >
-                                <span className="font-semibold">
-                                  {item.product_name} × {item.quantity}
-                                </span>
-                                <span className="font-bold">
-                                  ₹{item.line_total_inr}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-
-                          <div
-                            className="mt-3 grid grid-cols-2 gap-2"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              disabled={isOrderBusy}
-                              onClick={() =>
-                                void handleAcceptOrder(pendingView.order.id)
-                              }
-                              className="rounded-xl bg-[#0C831F] px-3 py-2.5 text-xs font-extrabold text-white shadow-sm transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
-                            >
-                              {isOrderBusy ? 'Working...' : 'Accept'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isOrderBusy}
-                              onClick={() =>
-                                void handleRefuseOrder(
-                                  pendingView.order.id,
-                                  true
-                                )
-                              }
-                              className="rounded-xl border border-red-400/70 bg-[var(--hd-surface)] px-3 py-2.5 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:text-red-300"
-                            >
-                              Reject
-                            </button>
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-
-              {/* Right: Active Orders In Progress List */}
-              <section
-                id="active-orders-in-progress"
-                aria-label="Active Orders In Progress"
-                className={`rounded-2xl border p-4 shadow-xs ${
-                  acceptedOrders.length > 0
-                    ? 'border-[#0C831F]/60 bg-[var(--hd-surface)] dark:border-[#06B6D4]/60'
-                    : 'border-[var(--hd-border)] bg-[var(--hd-surface)]'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-black">
-                      Active Orders In Progress
-                    </h2>
-                    <span
-                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase ${
-                        acceptedOrders.length > 0
-                          ? 'bg-[#0C831F] text-white dark:bg-[#06B6D4] dark:text-[#0B1120]'
-                          : 'bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
-                      }`}
-                    >
-                      {acceptedOrders.length} Active
-                    </span>
-                  </div>
-                </div>
-                <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
-                  Each accepted order runs independently with its own 20-minute
-                  timer &amp; handover code.
-                </p>
-
-                {acceptedOrders.length === 0 ? (
-                  <div className="mt-3 rounded-xl border border-dashed border-[var(--hd-border)] bg-[var(--hd-surface-muted)]/40 p-4 text-center text-xs text-[var(--hd-text-secondary)]">
-                    No active orders in progress for Room {loggedInRoom} right
-                    now.
-                  </div>
-                ) : (
-                  <div className="mt-3 max-h-[36rem] space-y-3 overflow-y-auto pr-1">
-                    {acceptedOrders.map((activeView, idx) => {
-                      const activeOrderExpiresInSec =
-                        getActiveOrderExpiresInSec(activeView);
-                      const buyerReceivedRemainingSec =
-                        getBuyerReceivedRemainingSec(activeView);
-                      const isOrderBusy = Boolean(
-                        busyOrderIds[activeView.order.id]
-                      );
-                      return (
-                        <article
-                          key={activeView.order.id}
-                          className="rounded-2xl border-2 border-[#0C831F] bg-[var(--hd-surface)] p-3.5 shadow-sm dark:border-[#06B6D4]"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="inline-flex items-center rounded-full bg-[#0C831F] px-2 py-0.5 text-[10px] font-extrabold uppercase text-white dark:bg-[#06B6D4] dark:text-[#0B1120]">
-                                  Order #{idx + 1} • Confirmed Active
-                                </span>
-                                <span className="font-mono text-[10px] font-bold text-[var(--hd-text-secondary)]">
-                                  #{activeView.order.id.slice(-6)}
-                                </span>
-                              </div>
-                              <p className="mt-1.5 text-xs font-extrabold uppercase text-[var(--hd-text)]">
-                                {activeView.order.delivery_type === 'delivery'
-                                  ? `Room-to-Room Service (Deliver to Room ${activeView.order.consumer_room})`
-                                  : 'Self-Pickup at Your Room'}
-                              </p>
-                              {activeView.order.delivery_type === 'delivery' && (
-                                <p className="mt-0.5 text-[11px] font-semibold text-[#0C831F] dark:text-[#06B6D4]">
-                                  WhatsApp handoff active on buyer screen for Room{' '}
-                                  {activeView.order.consumer_room}
-                                </p>
-                              )}
-                            </div>
-                            <div className="text-right">
-                              <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
-                                20m Expiry:{' '}
-                                <span className="font-mono font-black text-[var(--hd-text)]">
-                                  {formatCountdown(activeOrderExpiresInSec)}
-                                </span>
-                              </p>
-                              <p className="text-[10px] font-semibold text-[var(--hd-text-secondary)]">
-                                {buyerReceivedRemainingSec > 0 ? (
-                                  <>
-                                    3m &quot;I received it&quot; in{' '}
-                                    <span className="font-mono font-bold">
-                                      {formatCountdown(
-                                        buyerReceivedRemainingSec
-                                      )}
-                                    </span>
-                                  </>
-                                ) : (
-                                  <span className="text-[#0C831F] dark:text-[#06B6D4]">
-                                    Buyer &quot;I received it&quot; unlocked (3m+)
-                                  </span>
-                                )}
-                              </p>
-                              <p className="text-lg font-black">
-                                Collect ₹{activeView.order.total_payable_inr}
-                              </p>
-                            </div>
-                          </div>
-
-                          <ul className="mt-2.5 divide-y divide-[var(--hd-border)] border-y border-[var(--hd-border)] text-xs">
-                            {activeView.items.map((item) => (
-                              <li
-                                key={item.id}
-                                className="flex items-center justify-between py-1.5"
-                              >
-                                <span className="font-semibold">
-                                  {item.product_name} × {item.quantity}
-                                </span>
-                                <span className="font-bold">
-                                  ₹{item.line_total_inr}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-
-                          {activeView.keypad_locked && (
-                            <div
-                              role="alert"
-                              className="mt-2.5 rounded-xl border-2 border-red-500 bg-[var(--hd-danger-soft)] p-2.5 text-xs font-bold text-red-800 dark:text-red-200"
-                            >
-                              KEYPAD LOCKED (2 Wrong Taps): This order is
-                              flagged for admin review. Ask the buyer to wait or
-                              contact Admin.
-                            </div>
-                          )}
-
-                          <p className="mt-2.5 text-xs font-bold text-[var(--hd-text-secondary)]">
-                            Ask buyer for verification letter (wrong taps:{' '}
-                            {activeView.order.wrong_attempts}/2):
-                          </p>
-
-                          <div className="mt-2 grid grid-cols-4 gap-2">
-                            {LETTERS.map((letter) => (
-                              <button
-                                key={letter}
-                                type="button"
-                                disabled={
-                                  isOrderBusy || activeView.keypad_locked
-                                }
-                                onClick={() =>
-                                  void handleVerifyLetter(
-                                    activeView.order.id,
-                                    letter,
-                                    activeView.order.commission_inr
-                                  )
-                                }
-                                className="h-12 rounded-2xl border-2 border-[var(--hd-border)] bg-[var(--hd-surface-muted)] text-xl font-black transition hover:border-[#0C831F] hover:bg-[#0C831F] hover:text-white active:scale-95 disabled:opacity-40 dark:hover:border-[#06B6D4] dark:hover:bg-[#06B6D4] dark:hover:text-[#0B1120]"
-                              >
-                                {letter}
-                              </button>
-                            ))}
-                          </div>
-
-                          <button
-                            type="button"
-                            disabled={isOrderBusy}
-                            onClick={() =>
-                              void handleRefuseOrder(activeView.order.id, false)
-                            }
-                            className="mt-2.5 w-full rounded-xl border border-red-400/70 bg-[var(--hd-danger-soft)] px-3 py-2 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:text-red-300"
-                          >
-                            Can&apos;t fulfil / Out of Stock (₹
-                            {RETAILER_OUT_OF_STOCK_PENALTY_INR} penalty, zeroes
-                            stock &amp; reroutes)
-                          </button>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-            </div>
 
             {/* Pending Reward Card */}
             {pendingRewards.length > 0 && (
@@ -3669,7 +3768,7 @@ export function SellerApp() {
                         }
                         className="rounded-lg bg-[#0C831F] px-3 py-1.5 text-xs font-extrabold text-white transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                       >
-                        {isOrderBusy ? 'Working...' : 'Accept'}
+                        {isOrderBusy ? 'Working...' : 'Accept Order'}
                       </button>
                       <button
                         type="button"
@@ -3679,7 +3778,7 @@ export function SellerApp() {
                         }
                         className="rounded-lg border border-red-400/80 bg-[var(--hd-surface)] px-3 py-1.5 text-xs font-extrabold text-red-700 transition active:scale-95 disabled:opacity-50 dark:text-red-300"
                       >
-                        Reject
+                        Reject Order
                       </button>
                     </div>
                   </div>
