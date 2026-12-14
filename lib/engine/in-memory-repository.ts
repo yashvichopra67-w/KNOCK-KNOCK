@@ -11,8 +11,9 @@ import type {
   OrderFilter,
   RewardClaimFilter,
 } from './repository';
-import type {
-  ConsumerDevice,
+import {
+  isPendingOrderStatus,
+  type ConsumerDevice,
   Order,
   OrderItem,
   OrderSecret,
@@ -39,7 +40,7 @@ function stockKey(roomNumber: string, productId: string): string {
 }
 
 function isOpenOrderStatus(status: Order['status']): boolean {
-  return status === 'pending_acceptance' || status === 'active';
+  return isPendingOrderStatus(status) || status === 'active';
 }
 
 export interface InMemoryInitialData {
@@ -618,12 +619,6 @@ export class InMemoryRepository implements EngineRepository {
           throw new EngineError(
             'ACTIVE_ORDER_EXISTS',
             'You already have an active order in progress. Complete or cancel it before placing another.'
-          );
-        }
-        if (existing.retailer_room === order.retailer_room) {
-          throw new EngineError(
-            'NO_ELIGIBLE_RETAILER',
-            'That seller room just accepted another order. Please try placing your order again.'
           );
         }
       }

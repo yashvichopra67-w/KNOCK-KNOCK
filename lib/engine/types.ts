@@ -100,12 +100,17 @@ export interface ConsumerDevice {
 export type DeliveryType = 'pickup' | 'delivery';
 export type DeliveryFeeInr = 0 | 5;
 export type OrderStatus =
+  | 'pending_confirmation'
   | 'pending_acceptance'
   | 'active'
   | 'completed'
   | 'cancelled_buyer'
   | 'refused_seller'
   | 'expired';
+
+export function isPendingOrderStatus(status: OrderStatus): boolean {
+  return status === 'pending_confirmation' || status === 'pending_acceptance';
+}
 
 export interface Order {
   id: string;

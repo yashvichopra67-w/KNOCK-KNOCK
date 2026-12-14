@@ -85,17 +85,41 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  const roomLabel = record.consumer_room
-    ? `Room ${record.consumer_room}`
-    : 'Self-Pickup';
+  const deliveryLabel =
+    record.delivery_type === 'delivery'
+      ? record.consumer_room
+        ? `Room-to-Room (Room ${record.consumer_room})`
+        : 'Room-to-Room'
+      : 'Self-Pickup';
   const amountLabel =
     typeof record.total_payable_inr === 'number'
-      ? ` • ₹${record.total_payable_inr}`
+      ? `₹${record.total_payable_inr} • `
       : '';
 
+  let itemsSummary = '';
+  if (record.id) {
+    const { data: orderItems } = await supabase
+      .from('order_items')
+      .select('product_name, quantity')
+      .eq('order_id', record.id)
+      .order('id', { ascending: true });
+    if (orderItems && orderItems.length > 0) {
+      itemsSummary = orderItems
+        .map(
+          (i: { product_name: string; quantity: number }) =>
+            `${i.quantity}x ${i.product_name}`
+        )
+        .join(', ');
+    }
+  }
+
+  const detailsPart = itemsSummary
+    ? `${amountLabel}${deliveryLabel} • ${itemsSummary}`
+    : `${amountLabel}${deliveryLabel}`;
+
   const notificationPayload = JSON.stringify({
-    title: 'KNOCK-KNOCK: New Order!',
-    body: `${roomLabel}${amountLabel} — Tap to view and accept.`,
+    title: 'KNOCK-KNOCK: Incoming Request!',
+    body: `${detailsPart} — Tap to Accept or Decline.`,
     url: '/retailer',
     tag: `order-${record.id ?? Date.now()}`,
   });

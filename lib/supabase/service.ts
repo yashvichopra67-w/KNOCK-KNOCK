@@ -1831,6 +1831,7 @@ export class SupabaseHostelDropService {
     retailer: PublicRetailerView;
     products: SellerProductView[];
     active_order: SellerOrderView | null;
+    active_orders: SellerOrderView[];
     recent_orders: SellerOrderView[];
     reward_claims: RewardClaim[];
   }> {
@@ -1843,11 +1844,16 @@ export class SupabaseHostelDropService {
       retailer: PublicRetailerView;
       products: SellerProductView[];
       active_order: SellerOrderView | null;
+      active_orders?: SellerOrderView[];
       recent_orders: SellerOrderView[];
       reward_claims: RewardClaim[];
     };
+    const activeOrders =
+      dashboard.active_orders ??
+      (dashboard.active_order ? [dashboard.active_order] : []);
     return {
       ...dashboard,
+      active_orders: activeOrders,
       products: (dashboard.products ?? []).map((p) => ({
         ...p,
         category: normalizeProductCategory(p.category, p.id || p.name),

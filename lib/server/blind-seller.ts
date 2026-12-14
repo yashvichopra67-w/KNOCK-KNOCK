@@ -1,7 +1,8 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type { CatalogProductView } from '@/lib/engine/engine';
-import type {
-  BagLineInput,
+import {
+  isPendingOrderStatus,
+  type BagLineInput,
   BlindBundleMatchResult,
   BlindStorefrontProduct,
   BuyerOrderView,
@@ -91,9 +92,7 @@ export function buildBlindStorefrontProducts(summary: {
 
   return summary.products.map((product) => {
     const allForProduct = listingsByProduct.get(product.id) ?? [];
-    const eligibleForProduct = allForProduct.filter(
-      (l) => !l.is_busy && l.quantity > 0
-    );
+    const eligibleForProduct = allForProduct.filter((l) => l.quantity > 0);
     const pricePool =
       eligibleForProduct.length > 0 ? eligibleForProduct : allForProduct;
     const minPrice =
@@ -109,8 +108,6 @@ export function buildBlindStorefrontProducts(summary: {
         ? Math.max(...eligibleForProduct.map((l) => l.quantity))
         : 0;
     const deliveryAvailable = eligibleForProduct.some((l) => l.offers_delivery);
-    const isBusyOnly =
-      maxQty === 0 && allForProduct.some((l) => l.is_busy && l.quantity > 0);
 
     return {
       id: product.id,
@@ -122,7 +119,7 @@ export function buildBlindStorefrontProducts(summary: {
       available_in_eligible_rooms: eligibleForProduct.length,
       max_single_room_quantity: maxQty,
       delivery_available: deliveryAvailable,
-      is_busy_only: isBusyOnly,
+      is_busy_only: false,
     };
   });
 }
@@ -159,7 +156,7 @@ export function matchSameSellerBundle(params: {
     { offersDelivery: boolean; items: Map<string, StorefrontListing> }
   >();
   for (const l of params.listings) {
-    if (l.is_busy || l.quantity <= 0) continue;
+    if (l.quantity <= 0) continue;
     if (normConsumerRoom && l.retailer_room.trim().toLowerCase() === normConsumerRoom) {
       continue;
     }
@@ -253,7 +250,7 @@ export function sanitizeBuyerOrderViewForClient(
   view: BuyerOrderView | null
 ): BuyerOrderView | null {
   if (!view) return null;
-  if (view.order.status === 'pending_acceptance') {
+  if (isPendingOrderStatus(view.order.status)) {
     return {
       ...view,
       order: {

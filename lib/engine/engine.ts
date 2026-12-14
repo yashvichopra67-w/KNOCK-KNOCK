@@ -42,8 +42,9 @@ import {
 } from './crypto';
 import { EngineError } from './errors';
 import type { EngineRepository, EngineStore } from './repository';
-import type {
-  AdminAccountDirectoryEntry,
+import {
+  isPendingOrderStatus,
+  type AdminAccountDirectoryEntry,
   AdminReassignRoomInput,
   AdminReassignRoomResult,
   BagLineInput,
@@ -85,7 +86,7 @@ function toIso(ms: number): Timestamp {
 }
 
 function isOpenStatus(status: OrderStatus): boolean {
-  return status === 'pending_acceptance' || status === 'active';
+  return isPendingOrderStatus(status) || status === 'active';
 }
 
 export function isRetailerFrozen(
@@ -264,7 +265,6 @@ export class HostelDropEngine {
     retailer: Retailer,
     nowMs: number,
     options: {
-      activeRoomSet: Set<string>;
       excludedRooms: Set<string>;
       consumerRoom: string | null;
       deliveryType: DeliveryType;
@@ -283,9 +283,6 @@ export class HostelDropEngine {
       return false;
     }
     if (nowMs - toMs(retailer.last_seen) > RETAILER_HEARTBEAT_TTL_MS) {
-      return false;
-    }
-    if (options.activeRoomSet.has(retailer.room_number)) {
       return false;
     }
     if (options.excludedRooms.has(retailer.room_number)) {
@@ -337,7 +334,7 @@ export class HostelDropEngine {
     nowMs: number
   ): Promise<Order[]> {
     const openOrders = await store.listOrders({
-      statuses: ['pending_acceptance', 'active'],
+      statuses: ['pending_confirmation', 'pending_acceptance', 'active'],
     });
     const expired: Order[] = [];
     for (const order of openOrders) {
@@ -703,14 +700,12 @@ export class HostelDropEngine {
     const nowMs = this.nowMs();
     return this.repository.runInTransaction(async (store) => {
       await this.expireStaleOrdersInternal(store, nowMs);
-      const [products, retailers, openOrders, allStock] = await Promise.all([
+      const [products, retailers, allStock] = await Promise.all([
         store.listProducts(),
         store.listRetailers(),
-        store.listOrders({ statuses: ['pending_acceptance', 'active'] }),
         store.listAllStock(),
       ]);
 
-      const activeRoomSet = new Set(openOrders.map((o) => o.retailer_room));
       const onlineRooms = retailers.filter(
         (r) =>
           r.is_open &&
@@ -720,7 +715,6 @@ export class HostelDropEngine {
       );
       const eligibleRooms = retailers.filter((r) =>
         this.isRetailerBaseAvailable(r, nowMs, {
-          activeRoomSet,
           excludedRooms: new Set(),
           consumerRoom: null,
           deliveryType: 'pickup',
@@ -789,7 +783,7 @@ export class HostelDropEngine {
             retailer_room: room.room_number,
             seller_name: room.seller_name,
             offers_delivery: room.offers_delivery,
-            is_busy: activeRoomSet.has(room.room_number),
+            is_busy: false,
             product_id: product.id,
             name: product.name,
             category: product.category,
@@ -879,13 +873,11 @@ export class HostelDropEngine {
     | { ok: true; retailer: Retailer; stockMap: Map<string, RetailerStock> }
     | { ok: false; diagnostics: RoutingDiagnostics }
   > {
-    const [retailers, openOrders, allStock] = await Promise.all([
+    const [retailers, allStock] = await Promise.all([
       store.listRetailers(),
-      store.listOrders({ statuses: ['pending_acceptance', 'active'] }),
       store.listAllStock(),
     ]);
 
-    const activeRoomSet = new Set(openOrders.map((o) => o.retailer_room));
     const stockEntryMap = new Map<string, RetailerStock>();
     for (const s of allStock) {
       stockEntryMap.set(`${s.retailer_room}::${s.product_id}`, s);
@@ -895,7 +887,6 @@ export class HostelDropEngine {
 
     const baseEligible = retailers.filter((r) =>
       this.isRetailerBaseAvailable(r, params.nowMs, {
-        activeRoomSet,
         excludedRooms: params.excludedRooms,
         consumerRoom: params.consumerRoom,
         deliveryType: params.deliveryType,
@@ -997,9 +988,9 @@ export class HostelDropEngine {
 
     const blockingNames = blockingItems.map((b) => b.product_name).join(', ');
     const message = targetRoom
-      ? `Room ${targetRoom} is currently unavailable, busy, or lacks stock for your bag (${blockingNames}).`
+      ? `Room ${targetRoom} is currently offline or lacks stock for your bag (${blockingNames}).`
       : baseEligible.length === 0
-        ? `No eligible seller room is currently available for your bag (${blockingNames}). You can try again shortly or place a second order once an active order completes.`
+        ? `No eligible seller room is currently available for your bag (${blockingNames}). Please check item availability or try again shortly.`
         : `No single seller room currently holds all requested quantities together. Item(s) preventing single-room fulfillment: ${blockingNames}. Remove or adjust these item(s) now — you can place a second order once the first completes.`;
 
     return {
@@ -1035,7 +1026,7 @@ export class HostelDropEngine {
 
     const existingOpenForDevice = await store.listOrders({
       device_id: consumer.device_id,
-      statuses: ['pending_acceptance', 'active'],
+      statuses: ['pending_confirmation', 'pending_acceptance', 'active'],
     });
     if (existingOpenForDevice.length > 0) {
       throw new EngineError(
@@ -1132,7 +1123,7 @@ export class HostelDropEngine {
       subtotal_inr: subtotalInr,
       total_payable_inr: totalPayableInr,
       commission_inr: commissionInr,
-      status: 'pending_acceptance',
+      status: 'pending_confirmation',
       rerouted_from_order_id: input.rerouted_from_order_id ?? null,
       wrong_attempts: 0,
       is_flagged: false,
@@ -1188,7 +1179,7 @@ export class HostelDropEngine {
       if (order.status === 'expired') {
         throw new EngineError('ORDER_EXPIRED', 'Order has expired.');
       }
-      if (order.status !== 'pending_acceptance') {
+      if (!isPendingOrderStatus(order.status)) {
         throw new EngineError(
           'ORDER_NOT_ACTIVE',
           `Order is not awaiting acceptance (status: ${order.status}).`
@@ -1649,7 +1640,7 @@ export class HostelDropEngine {
       }
 
       // Declining a pending buy request restores stock without auto-rerouting.
-      if (order.status === 'pending_acceptance') {
+      if (isPendingOrderStatus(order.status)) {
         const declinedOrder: Order = {
           ...order,
           status: 'refused_seller',
@@ -1788,7 +1779,7 @@ export class HostelDropEngine {
       const [retailers, allStock, openOrders] = await Promise.all([
         store.listRetailers(),
         store.listAllStock(),
-        store.listOrders({ statuses: ['pending_acceptance', 'active'] }),
+        store.listOrders({ statuses: ['pending_confirmation', 'pending_acceptance', 'active'] }),
       ]);
 
       const activeRoomSet = new Set(openOrders.map((o) => o.retailer_room));
@@ -2724,7 +2715,7 @@ export class HostelDropEngine {
           store.getOrderSecret(order.id),
         ]);
         const retailer = retailerMap.get(order.retailer_room);
-        const isPending = order.status === 'pending_acceptance';
+        const isPending = isPendingOrderStatus(order.status);
         views.push({
           order,
           items,
@@ -2753,6 +2744,7 @@ export class HostelDropEngine {
     retailer: PublicRetailerView;
     products: SellerProductView[];
     active_order: SellerOrderView | null;
+    active_orders: SellerOrderView[];
     recent_orders: SellerOrderView[];
     reward_claims: RewardClaim[];
   }> {
@@ -2799,25 +2791,37 @@ export class HostelDropEngine {
           };
         });
 
-      const sellerOrders: SellerOrderView[] = [];
-      for (const order of orders.slice(0, 15)) {
+      const hydrateOrder = async (order: Order): Promise<SellerOrderView> => {
         const items = await store.getOrderItems(order.id);
-        sellerOrders.push({
+        return {
           order,
           items,
           keypad_locked:
             order.is_flagged ||
             order.wrong_attempts >= MAX_WRONG_SECRET_ATTEMPTS,
-        });
+        };
+      };
+
+      const openOrdersRaw = orders.filter((o) => isOpenStatus(o.status));
+      const activeOrders: SellerOrderView[] = [];
+      for (const order of openOrdersRaw) {
+        activeOrders.push(await hydrateOrder(order));
       }
 
-      const activeOrder =
-        sellerOrders.find((o) => isOpenStatus(o.order.status)) ?? null;
+      const activeById = new Map(activeOrders.map((v) => [v.order.id, v]));
+      const sellerOrders: SellerOrderView[] = [];
+      for (const order of orders.slice(0, 15)) {
+        const cached = activeById.get(order.id);
+        sellerOrders.push(cached ?? (await hydrateOrder(order)));
+      }
+
+      const activeOrder = activeOrders[0] ?? null;
 
       return {
         retailer: toPublicRetailerView(touchedRetailer, nowMs),
         products: productRows,
         active_order: activeOrder,
+        active_orders: activeOrders,
         recent_orders: sellerOrders,
         reward_claims: rewardClaims,
       };
@@ -3419,7 +3423,7 @@ export class HostelDropEngine {
 
         const openOrders = await store.listOrders({
           retailer_room: currentRetailer.room_number,
-          statuses: ['pending_acceptance', 'active'],
+          statuses: ['pending_confirmation', 'pending_acceptance', 'active'],
         });
         if (openOrders.length > 0) {
           throw new EngineError(

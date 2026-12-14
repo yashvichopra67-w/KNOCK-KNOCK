@@ -2,18 +2,19 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  BlindBundleMatchResult,
-  BlindStorefrontProduct,
-  BuyerOrderView,
-  ConsumerDevice,
-  DeliveryType,
-  ProductCategory,
-  RewardClaim,
-  RoutingDiagnostics,
-  SpinRewardClaim,
-  SpinRewardSettings,
-  SpinWheelResult,
+import {
+  isPendingOrderStatus,
+  type BlindBundleMatchResult,
+  type BlindStorefrontProduct,
+  type BuyerOrderView,
+  type ConsumerDevice,
+  type DeliveryType,
+  type ProductCategory,
+  type RewardClaim,
+  type RoutingDiagnostics,
+  type SpinRewardClaim,
+  type SpinRewardSettings,
+  type SpinWheelResult,
 } from '@/lib/engine/types';
 import {
   BUYER_NOT_RESPONDING_FALLBACK_MS,
@@ -60,7 +61,6 @@ export function BuyerApp() {
   const [onlineSellersCount, setOnlineSellersCount] = useState<number | null>(
     null
   );
-  const [eligibleSellersCount, setEligibleSellersCount] = useState<number>(0);
   const [deliverySellersCount, setDeliverySellersCount] = useState<number>(0);
   const [loaded, setLoaded] = useState(false);
   const [retailerSessionRoom, setRetailerSessionRoom] = useState<string | null>(
@@ -143,11 +143,6 @@ export function BuyerApp() {
           ? catJson.online_sellers_count
           : 0
       );
-      setEligibleSellersCount(
-        typeof catJson.eligible_sellers_count === 'number'
-          ? catJson.eligible_sellers_count
-          : 0
-      );
       setDeliverySellersCount(
         typeof catJson.delivery_sellers_count === 'number'
           ? catJson.delivery_sellers_count
@@ -215,15 +210,18 @@ export function BuyerApp() {
     return () => clearTimeout(timer);
   }, [refreshData]);
 
+  const activeOrderStatus = activeOrder?.order.status;
   useEffect(() => {
     if (!deviceId) return;
     const pollMs =
-      activeOrder?.order.status === 'pending_acceptance' ? 2500 : 5000;
+      activeOrderStatus && isPendingOrderStatus(activeOrderStatus)
+        ? 2500
+        : 5000;
     const poll = setInterval(() => {
       void refreshData(deviceId);
     }, pollMs);
     return () => clearInterval(poll);
-  }, [deviceId, activeOrder?.order.status, refreshData]);
+  }, [deviceId, activeOrderStatus, refreshData]);
 
   useEffect(() => {
     const init = setTimeout(() => setNowMs(Date.now()), 0);
@@ -531,7 +529,7 @@ export function BuyerApp() {
           text: 'Order marked completed. Streak +1!',
         });
       } else if (action === 'cancel') {
-        const wasPending = activeOrder.order.status === 'pending_acceptance';
+        const wasPending = isPendingOrderStatus(activeOrder.order.status);
         setActiveOrder(null);
         setBanner({
           type: 'info',
@@ -608,8 +606,9 @@ export function BuyerApp() {
     Math.round((streakCount / STREAK_REWARD_THRESHOLD) * 100)
   );
 
-  const isPendingAcceptance =
-    activeOrder?.order.status === 'pending_acceptance';
+  const isPendingAcceptance = activeOrder
+    ? isPendingOrderStatus(activeOrder.order.status)
+    : false;
   const isOrderActiveConfirmed = activeOrder?.order.status === 'active';
   const activeRefCreatedMs = activeOrder
     ? new Date(
@@ -1117,21 +1116,6 @@ export function BuyerApp() {
           </section>
         )}
 
-        {!noSellersOnline &&
-          loaded &&
-          (onlineSellersCount ?? 0) > 0 &&
-          eligibleSellersCount === 0 && (
-            <section className="rounded-2xl border border-amber-400/50 bg-[var(--hd-amber-soft)] p-3.5 text-xs">
-              <p className="font-bold text-amber-900 dark:text-amber-300">
-                All online sellers are currently fulfilling an active order
-              </p>
-              <p className="mt-0.5 text-[var(--hd-text-secondary)]">
-                Availability will refresh automatically as soon as a room becomes
-                free.
-              </p>
-            </section>
-          )}
-
         {/* Blind Single-Seller Bundling Shelf ("This seller also has") */}
         {bagCount > 0 && !activeOrder && sameSellerItems.length > 0 && (
           <section
@@ -1319,11 +1303,7 @@ export function BuyerApp() {
                               : 'bg-[var(--hd-surface-muted)] text-[var(--hd-text-secondary)]'
                           }`}
                         >
-                          {available
-                            ? 'Available in Hostel'
-                            : product.is_busy_only
-                              ? 'Seller Busy'
-                              : 'Out of Stock'}
+                          {available ? 'Available in Hostel' : 'Out of Stock'}
                         </span>
                         {available && product.delivery_available && (
                           <span className="rounded-md bg-[#F8CB46]/30 px-1.5 py-0.5 text-[10px] font-bold">
@@ -1337,9 +1317,7 @@ export function BuyerApp() {
                       <p className="mt-0.5 text-[11px] font-medium text-[var(--hd-text-secondary)]">
                         {available
                           ? `Max ${maxAllowed} per order`
-                          : product.is_busy_only
-                            ? 'All stocked rooms busy'
-                            : 'Currently out of stock'}
+                          : 'Currently out of stock'}
                       </p>
                     </div>
                   </div>
@@ -1380,13 +1358,11 @@ export function BuyerApp() {
                         onClick={() => updateBagQty(product.id, 1, maxAllowed)}
                         className="rounded-xl border border-[#0C831F] bg-[#0C831F]/10 px-3 py-1.5 text-xs font-extrabold text-[#0C831F] transition active:scale-95 disabled:border-[var(--hd-border)] disabled:bg-[var(--hd-surface-muted)] disabled:text-[var(--hd-text-secondary)] dark:border-[#06B6D4] dark:bg-[#06B6D4]/15 dark:text-[#06B6D4] dark:disabled:border-[var(--hd-border)] dark:disabled:bg-[var(--hd-surface-muted)] dark:disabled:text-[var(--hd-text-secondary)]"
                       >
-                        {product.is_busy_only
-                          ? 'Busy'
-                          : !available
-                            ? 'Out'
-                            : activeOrder
-                              ? 'Locked'
-                              : '+ ADD'}
+                        {!available
+                          ? 'Out'
+                          : activeOrder
+                            ? 'Locked'
+                            : '+ ADD'}
                       </button>
                     )}
                   </div>
@@ -1410,7 +1386,7 @@ export function BuyerApp() {
                 >
                   <div className="min-w-0">
                     <p className="truncate font-bold">
-                      {v.order.status === 'pending_acceptance'
+                      {isPendingOrderStatus(v.order.status)
                         ? 'Pending Seller Confirmation'
                         : v.order.delivery_type === 'delivery'
                           ? `Room-to-Room (${v.retailer_phone || v.retailer_name || 'Seller'})`
@@ -1522,7 +1498,7 @@ export function BuyerApp() {
                 </div>
                 <p className="truncate text-base font-black">
                   {isPendingAcceptance
-                    ? 'Matching Seller — Approval Pending'
+                    ? 'Waiting for seller to confirm...'
                     : activeOrder.order.delivery_type === 'delivery'
                       ? `${activeOrder.retailer_phone || 'Seller'} (${activeOrder.retailer_name})`
                       : `Seller Room ${activeOrder.order.retailer_room} (${activeOrder.retailer_name})`}

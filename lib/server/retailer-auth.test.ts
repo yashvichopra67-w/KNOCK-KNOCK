@@ -683,7 +683,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     );
     expect(orderRes.status).toBe(201);
     const orderJson = await orderRes.json();
-    expect(orderJson.order_view.order.status).toBe('pending_acceptance');
+    expect(orderJson.order_view.order.status).toBe('pending_confirmation');
     // Seller identifiers strictly hidden pre-confirmation
     expect(orderJson.order_view.order.retailer_room).toBe('');
     expect(orderJson.order_view.retailer_name).toBe('');

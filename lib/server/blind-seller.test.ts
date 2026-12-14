@@ -137,7 +137,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     const orderId = orderJson.order_view.order.id as string;
 
     // Pre-acceptance: room, phone, name, UPI, secret_letter must all be hidden
-    expect(orderJson.order_view.order.status).toBe('pending_acceptance');
+    expect(orderJson.order_view.order.status).toBe('pending_confirmation');
     expect(orderJson.order_view.order.retailer_room).toBe('');
     expect(orderJson.order_view.retailer_phone).toBeNull();
     expect(orderJson.order_view.retailer_name).toBe('');
