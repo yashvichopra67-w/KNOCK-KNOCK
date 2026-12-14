@@ -1045,51 +1045,66 @@ export function BuyerApp() {
             </div>
 
             {banner.diagnostics?.blocking_items &&
-              banner.diagnostics.blocking_items.length > 0 && (
-                <div className="mt-3 rounded-xl border border-current/20 bg-[var(--hd-surface)] p-3 text-[var(--hd-text)]">
-                  <p className="font-bold">Single-Room Fulfillment Guidance</p>
-                  <p className="mt-0.5 text-[11px] text-[var(--hd-text-secondary)]">
-                    Every order must come from a single seller room. Adjust or
-                    remove blocking item(s) below — you can place a second order
-                    once the first completes.
-                  </p>
-                  <ul className="mt-2 space-y-2">
-                    {banner.diagnostics.blocking_items.map((item) => (
-                      <li
-                        key={item.product_id}
-                        className="flex items-center justify-between gap-2 rounded-lg bg-[var(--hd-surface-muted)] px-2.5 py-2"
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate font-bold">
-                            {item.product_name}
-                          </p>
-                          <p className="text-[11px] text-[var(--hd-text-secondary)]">
-                            In bag: {item.requested_quantity} • Available:{' '}
-                            {item.max_available_in_any_eligible_room}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            adjustBlockingItem(
-                              item.product_id,
-                              item.reason === 'split_across_rooms'
-                                ? 0
-                                : item.max_available_in_any_eligible_room
-                            )
-                          }
-                          className="shrink-0 rounded-lg bg-[#0C831F] px-2.5 py-1 text-[11px] font-bold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
+              banner.diagnostics.blocking_items.length > 0 && (() => {
+                const blockingItems = banner.diagnostics!.blocking_items;
+                const hasInsufficient = blockingItems.some(
+                  (item) => item.reason === 'insufficient_stock'
+                );
+                const hasSplit = blockingItems.some(
+                  (item) => item.reason === 'split_across_rooms'
+                );
+                return (
+                  <div className="mt-3 rounded-xl border border-current/20 bg-[var(--hd-surface)] p-3 text-[var(--hd-text)]">
+                    <p className="font-bold">
+                      {hasInsufficient && !hasSplit
+                        ? 'Item Stock & Reservation Update'
+                        : 'Single-Room Fulfillment Guidance'}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[var(--hd-text-secondary)]">
+                      {hasInsufficient && !hasSplit
+                        ? 'One or more items in your bag ran out of available stock or are currently reserved by another active order.'
+                        : 'Every order must come from a single seller room. Adjust or remove blocking item(s) below — you can place a second order once the first completes.'}
+                    </p>
+                    <ul className="mt-2 space-y-2">
+                      {blockingItems.map((item) => (
+                        <li
+                          key={item.product_id}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-[var(--hd-surface-muted)] px-2.5 py-2"
                         >
-                          {item.reason === 'split_across_rooms' ||
-                          item.max_available_in_any_eligible_room === 0
-                            ? 'Remove'
-                            : `Set to ${item.max_available_in_any_eligible_room}`}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+                          <div className="min-w-0">
+                            <p className="truncate font-bold">
+                              {item.product_name}
+                            </p>
+                            <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                              {item.reason === 'insufficient_stock' &&
+                              item.max_available_in_any_eligible_room === 0
+                                ? `In bag: ${item.requested_quantity} • Out of stock / reserved by another order`
+                                : `In bag: ${item.requested_quantity} • Available: ${item.max_available_in_any_eligible_room}`}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              adjustBlockingItem(
+                                item.product_id,
+                                item.reason === 'split_across_rooms'
+                                  ? 0
+                                  : item.max_available_in_any_eligible_room
+                              )
+                            }
+                            className="shrink-0 rounded-lg bg-[#0C831F] px-2.5 py-1 text-[11px] font-bold text-white dark:bg-[#06B6D4] dark:text-[#0B1120]"
+                          >
+                            {item.reason === 'split_across_rooms' ||
+                            item.max_available_in_any_eligible_room === 0
+                              ? 'Remove'
+                              : `Set to ${item.max_available_in_any_eligible_room}`}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })()}
           </section>
         )}
 

@@ -1419,4 +1419,92 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
       })
     ).rejects.toMatchObject({ code: 'NO_ELIGIBLE_RETAILER' });
   });
+
+  it('keeps independent 5m/3m/20m timers, stock restoration on partial expiry, and delivery WhatsApp handoff across concurrent orders', async () => {
+    const clock = createClock();
+    const repo = createSeededRepository(new Date(clock.now()).toISOString());
+    const engine = new HostelDropEngine({ repository: repo, now: clock.now });
+
+    // Only Room 101 open, with 3 Tedhe Medhe in stock
+    await engine.updateRetailerSettings('204', { is_open: false });
+    await engine.updateRetailerStock('101', 'tedhe-medhe', 3);
+
+    // At T=0: Order A (Room-to-Room delivery, qty 1) arrives
+    const orderA = await engine.placeOrder({
+      device_id: 'dev-timer-a',
+      delivery_type: 'delivery',
+      consumer_room: '501',
+      items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
+    });
+    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(2);
+
+    // Advance 2m: Retailer accepts Order A (its 20m active timer starts at T+2m -> T+22m)
+    clock.advanceMinutes(2);
+    const acceptedA = await engine.acceptOrderBySeller(orderA.order.id, '101');
+    expect(acceptedA.order.status).toBe('active');
+    expect(
+      new Date(acceptedA.order.expires_at).getTime() -
+        new Date(acceptedA.order.accepted_at!).getTime()
+    ).toBe(20 * 60 * 1000);
+
+    // At T+2m: Order B (Self-Pickup, qty 2) arrives concurrently while Order A is active
+    const orderB = await engine.placeOrder({
+      device_id: 'dev-timer-b',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'tedhe-medhe', quantity: 2 }],
+    });
+    expect(orderB.order.retailer_room).toBe('101');
+    // Stock is now 0 -> Order C requesting 1 more cannot over-commit and returns clear reservation message
+    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(0);
+    await expect(
+      engine.placeOrder({
+        device_id: 'dev-timer-c',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
+      })
+    ).rejects.toMatchObject({
+      code: 'NO_ELIGIBLE_RETAILER',
+      message: expect.stringContaining('Out of stock / reserved by another order'),
+    });
+
+    // Buyer A dashboard reveals retailer_phone for Room-to-Room delivery; Buyer B is still pending (hidden)
+    const buyerADash = await engine.getBuyerDashboardData('dev-timer-a');
+    expect(buyerADash.active_order?.order.status).toBe('active');
+    expect(buyerADash.active_order?.retailer_phone).toBe('+919800000101');
+    const buyerBDashPending = await engine.getBuyerDashboardData('dev-timer-b');
+    expect(buyerBDashPending.active_order?.retailer_phone).toBeNull();
+    expect(buyerBDashPending.active_order?.retailer_name).toBe('');
+
+    // At T+4m (2m after Order A accepted): "I received it" is still TOO_EARLY (needs 3m)
+    clock.advanceMinutes(2);
+    await expect(
+      engine.completeOrderByBuyer(orderA.order.id, 'dev-timer-a')
+    ).rejects.toMatchObject({ code: 'TOO_EARLY' });
+
+    // At T+7m (5m since Order B placed, 5m since Order A accepted):
+    // Order B expires after 5m and restores ONLY its 2 units; Order A stays active!
+    clock.advanceMinutes(3);
+    const sellerDash = await engine.getSellerDashboardData('101');
+    expect(sellerDash.active_orders).toHaveLength(1);
+    expect(sellerDash.active_orders[0].order.id).toBe(orderA.order.id);
+    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(2);
+
+    // Order A's 3-minute "I received it" fallback is now unlocked and completes cleanly
+    const completedA = await engine.completeOrderByBuyer(
+      orderA.order.id,
+      'dev-timer-a'
+    );
+    expect(completedA.order.status).toBe('completed');
+
+    // Verify SellerApp UI exposes multi-order Incoming Order Requests & Active Orders In Progress
+    const sellerUiSource = readFileSync(
+      resolve(process.cwd(), 'components/SellerApp.tsx'),
+      'utf8'
+    );
+    expect(sellerUiSource).toContain('Incoming Order Requests');
+    expect(sellerUiSource).toContain('Active Orders In Progress');
+    expect(sellerUiSource).toContain('seenPendingOrderIdsRef');
+    expect(sellerUiSource).not.toContain('lastAlertedOrderIdRef');
+    expect(sellerUiSource).not.toContain('primaryPendingOrder');
+  });
 });

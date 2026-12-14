@@ -104,12 +104,6 @@ function mapRpcError(error: {
         'You already have an active order in progress. Complete or cancel it before placing another.'
       );
     }
-    if (msg.includes('idx_orders_one_active_per_retailer')) {
-      throw new EngineError(
-        'NO_ELIGIBLE_RETAILER',
-        'That seller room just accepted another order. Please try placing your order again.'
-      );
-    }
   }
 
   const match = /^([A-Z_]+):\s*([\s\S]*)$/.exec(msg);

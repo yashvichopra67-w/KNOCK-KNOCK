@@ -74,7 +74,7 @@ export async function POST(req: NextRequest) {
         target_retailer_room: explicitTarget ?? candidateRoom,
       });
     } catch (err) {
-      // If a silent candidate seller went busy/out-of-stock right before checkout,
+      // If a silent candidate seller went offline or out-of-stock right before checkout,
       // fall back to automatic routing across all eligible sellers for the same bag.
       if (
         !explicitTarget &&

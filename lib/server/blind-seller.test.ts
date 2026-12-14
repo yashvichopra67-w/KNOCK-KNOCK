@@ -257,4 +257,76 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     expect(migration0008).toContain("'retailer_phone'");
     expect(migration0008).toContain('SECURITY DEFINER');
   });
+
+  it('allows two distinct consumers to place concurrent POST /api/orders requests with the same single online retailer while reserving per-item stock', async () => {
+    const engine = globalThis.__hosteldropEngine!;
+    await engine.updateRetailerSettings('204', { is_open: false });
+    await engine.updateRetailerStock('101', 'amul-kool-milk', 1);
+    await engine.updateRetailerStock('101', 'maggi-2-min-masala', 3);
+
+    // Both consumers inspect same-seller bundle pointing to Room 101
+    const bundleResA = await sameSellerPost(
+      makeJsonRequest('http://localhost:3000/api/catalog/same-seller', {
+        items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
+        delivery_type: 'pickup',
+        device_id: 'dev-api-consumer-a',
+      })
+    );
+    const bundleA = await bundleResA.json();
+    expect(bundleA.matched).toBe(true);
+
+    const bundleResB = await sameSellerPost(
+      makeJsonRequest('http://localhost:3000/api/catalog/same-seller', {
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
+        delivery_type: 'pickup',
+        device_id: 'dev-api-consumer-b',
+      })
+    );
+    const bundleB = await bundleResB.json();
+    expect(bundleB.matched).toBe(true);
+
+    // Consumer A places order for the last Amul Kool (pending acceptance)
+    const orderResA = await placeOrderPost(
+      makeJsonRequest('http://localhost:3000/api/orders', {
+        device_id: 'dev-api-consumer-a',
+        delivery_type: 'pickup',
+        candidate_token: bundleA.candidate_token,
+        items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
+      })
+    );
+    expect(orderResA.status).toBe(201);
+    const orderJsonA = await orderResA.json();
+
+    // Consumer B concurrently places order for Maggi with the SAME online retailer while Order A is pending
+    const orderResB = await placeOrderPost(
+      makeJsonRequest('http://localhost:3000/api/orders', {
+        device_id: 'dev-api-consumer-b',
+        delivery_type: 'pickup',
+        candidate_token: bundleB.candidate_token,
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
+      })
+    );
+    expect(orderResB.status).toBe(201);
+    const orderJsonB = await orderResB.json();
+
+    // Consumer C trying to order the already-reserved Amul Kool gets an explicit item-level reservation error
+    const orderResC = await placeOrderPost(
+      makeJsonRequest('http://localhost:3000/api/orders', {
+        device_id: 'dev-api-consumer-c',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
+      })
+    );
+    expect(orderResC.status).toBe(409);
+    const orderJsonC = await orderResC.json();
+    expect(orderJsonC.code).toBe('NO_ELIGIBLE_RETAILER');
+    expect(orderJsonC.error).toContain('Out of stock / reserved by another order');
+
+    // Retailer dashboard simultaneously lists both pending orders
+    const sellerDash = await engine.getSellerDashboardData('101');
+    expect(sellerDash.active_orders).toHaveLength(2);
+    expect(sellerDash.active_orders.map((o) => o.order.id).sort()).toEqual(
+      [orderJsonA.order_view.order.id, orderJsonB.order_view.order.id].sort()
+    );
+  });
 });

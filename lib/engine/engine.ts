@@ -987,11 +987,34 @@ export class HostelDropEngine {
     }
 
     const blockingNames = blockingItems.map((b) => b.product_name).join(', ');
-    const message = targetRoom
-      ? `Room ${targetRoom} is currently offline or lacks stock for your bag (${blockingNames}).`
-      : baseEligible.length === 0
-        ? `No eligible seller room is currently available for your bag (${blockingNames}). Please check item availability or try again shortly.`
-        : `No single seller room currently holds all requested quantities together. Item(s) preventing single-room fulfillment: ${blockingNames}. Remove or adjust these item(s) now — you can place a second order once the first completes.`;
+    const zeroStockNames = insufficientItems
+      .filter((b) => b.max_available_in_any_eligible_room === 0)
+      .map((b) => b.product_name)
+      .join(', ');
+    const partialStockNames = insufficientItems
+      .filter((b) => b.max_available_in_any_eligible_room > 0)
+      .map(
+        (b) =>
+          `${b.product_name} (only ${b.max_available_in_any_eligible_room} left)`
+      )
+      .join(', ');
+
+    let message: string;
+    if (targetRoom) {
+      message = `Room ${targetRoom} is currently offline or lacks unreserved stock for your bag (${blockingNames}).`;
+    } else if (baseEligible.length === 0) {
+      message = `No eligible seller room is currently available for your bag (${blockingNames}). Please check item availability or try again shortly.`;
+    } else if (insufficientItems.length > 0) {
+      if (zeroStockNames && partialStockNames) {
+        message = `Out of stock / reserved by another order: ${zeroStockNames}. Insufficient available stock for: ${partialStockNames}.`;
+      } else if (zeroStockNames) {
+        message = `Out of stock / reserved by another order: ${zeroStockNames}. Remove or try again once pending orders finish.`;
+      } else {
+        message = `Insufficient unreserved stock available: ${partialStockNames}. Adjust quantities to place your order.`;
+      }
+    } else {
+      message = `No single seller room currently holds all requested quantities together. Item(s) preventing single-room fulfillment: ${blockingNames}. Remove or adjust these item(s) now — you can place a second order once the first completes.`;
+    }
 
     return {
       ok: false,
