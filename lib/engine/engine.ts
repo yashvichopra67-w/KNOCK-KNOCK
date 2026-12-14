@@ -2825,7 +2825,12 @@ export class HostelDropEngine {
         };
       };
 
-      const openOrdersRaw = orders.filter((o) => isOpenStatus(o.status));
+      const openOrdersRaw = orders
+        .filter((o) => isOpenStatus(o.status))
+        .sort(
+          (a, b) =>
+            new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+        );
       const activeOrders: SellerOrderView[] = [];
       for (const order of openOrdersRaw) {
         activeOrders.push(await hydrateOrder(order));

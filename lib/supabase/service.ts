@@ -104,6 +104,12 @@ function mapRpcError(error: {
         'You already have an active order in progress. Complete or cancel it before placing another.'
       );
     }
+    if (msg.includes('idx_orders_one_active_per_retailer')) {
+      throw new EngineError(
+        'INVALID_INPUT',
+        'Database index idx_orders_one_active_per_retailer is blocking concurrent active orders. Run supabase/migrations/0016_multi_order_accept_and_popup_fix.sql in Supabase SQL Editor.'
+      );
+    }
   }
 
   const match = /^([A-Z_]+):\s*([\s\S]*)$/.exec(msg);
@@ -1842,11 +1848,56 @@ export class SupabaseHostelDropService {
       recent_orders: SellerOrderView[];
       reward_claims: RewardClaim[];
     };
-    const activeOrders =
-      dashboard.active_orders ??
-      (dashboard.active_order ? [dashboard.active_order] : []);
+
+    const resolvedRoom = dashboard.retailer?.room_number || roomNumber;
+    let activeOrders: SellerOrderView[];
+
+    if (Array.isArray(dashboard.active_orders)) {
+      activeOrders = [...dashboard.active_orders].sort(
+        (a, b) =>
+          new Date(a.order.created_at).getTime() -
+          new Date(b.order.created_at).getTime()
+      );
+    } else {
+      // Fallback for older get_seller_dashboard RPCs that only return a single active_order:
+      // directly query all open pending/active orders for this retailer room.
+      const { data: openRows, error: openErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('retailer_room', resolvedRoom)
+        .in('status', ['pending_confirmation', 'pending_acceptance', 'active'])
+        .order('created_at', { ascending: true });
+
+      if (!openErr && openRows) {
+        const orderIds = (openRows as Order[]).map((o) => o.id);
+        const itemsByOrder = new Map<string, OrderItem[]>();
+        if (orderIds.length > 0) {
+          const { data: itemRows } = await supabase
+            .from('order_items')
+            .select('*')
+            .in('order_id', orderIds)
+            .order('id', { ascending: true });
+          for (const item of (itemRows ?? []) as OrderItem[]) {
+            const list = itemsByOrder.get(item.order_id) ?? [];
+            list.push(item);
+            itemsByOrder.set(item.order_id, list);
+          }
+        }
+        activeOrders = (openRows as Order[]).map((order) => ({
+          order,
+          items: itemsByOrder.get(order.id) ?? [],
+          keypad_locked:
+            order.is_flagged ||
+            order.wrong_attempts >= MAX_WRONG_SECRET_ATTEMPTS,
+        }));
+      } else {
+        activeOrders = dashboard.active_order ? [dashboard.active_order] : [];
+      }
+    }
+
     return {
       ...dashboard,
+      active_order: activeOrders[0] ?? dashboard.active_order ?? null,
       active_orders: activeOrders,
       products: (dashboard.products ?? []).map((p) => ({
         ...p,

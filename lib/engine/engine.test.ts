@@ -1504,7 +1504,41 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     expect(sellerUiSource).toContain('Incoming Order Requests');
     expect(sellerUiSource).toContain('Active Orders In Progress');
     expect(sellerUiSource).toContain('seenPendingOrderIdsRef');
+    expect(sellerUiSource).toContain('seenOrderIdsRef');
+    expect(sellerUiSource).toContain('Incoming Order Alert');
     expect(sellerUiSource).not.toContain('lastAlertedOrderIdRef');
     expect(sellerUiSource).not.toContain('primaryPendingOrder');
+
+    // Accepting 2nd order while 1st order is active leaves BOTH active independently
+    const oA = await engine.placeOrder({
+      device_id: 'dev-multi-accept-1',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
+    });
+    const oB = await engine.placeOrder({
+      device_id: 'dev-multi-accept-2',
+      delivery_type: 'delivery',
+      consumer_room: '502',
+      items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
+    });
+    await engine.acceptOrderBySeller(oA.order.id, '101');
+    await engine.acceptOrderBySeller(oB.order.id, '101');
+    const dashBothActive = await engine.getSellerDashboardData('101');
+    const activeIds = dashBothActive.active_orders
+      .filter((v) => v.order.status === 'active')
+      .map((v) => v.order.id);
+    expect(activeIds).toContain(oA.order.id);
+    expect(activeIds).toContain(oB.order.id);
+
+    const migration0016 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0016_multi_order_accept_and_popup_fix.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0016).toContain('DROP INDEX IF EXISTS public.idx_orders_one_active_per_retailer');
+    expect(migration0016).toContain('accept_order_seller');
+    expect(migration0016).toContain('get_seller_dashboard');
   });
 });

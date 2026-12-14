@@ -34,7 +34,9 @@ self.addEventListener('push', (event) => {
       body: payload.body,
       icon: '/icons/icon-192.png',
       badge: '/icons/icon-192.png',
-      tag: payload.tag,
+      tag: payload.order_id
+        ? `knock-knock-order-${payload.order_id}`
+        : `knock-knock-order-${Date.now()}`,
       renotify: true,
       requireInteraction: true,
       data: {
