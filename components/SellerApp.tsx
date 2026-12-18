@@ -12,7 +12,6 @@ import {
 } from '@/lib/engine/types';
 import type { SellerProductView } from '@/lib/engine/engine';
 import {
-  BUYER_RECEIVED_FALLBACK_MS,
   PENDING_REQUEST_EXPIRY_MS,
   RETAILER_FREEZE_DUES_THRESHOLD_INR,
   RETAILER_OUT_OF_STOCK_PENALTY_INR,
@@ -22,6 +21,7 @@ import {
   WEEKLY_KHATA_CYCLE_DAYS,
 } from '@/lib/engine/constants';
 import { formatCountdown, formatISTDateTime, formatISTTime } from '@/lib/format';
+import { buildCustomerWhatsAppUrl } from '@/lib/whatsapp';
 import {
   getSupabaseBrowserClient,
   isBrowserRealtimeEnabled,
@@ -683,7 +683,26 @@ export function SellerApp() {
     return () => clearInterval(poll);
   }, [loggedInRoom, hasPendingOrder, loadDashboard]);
 
-  // Automatic last_seen heartbeat every 60 seconds while open
+  // Immediately sync pending orders when returning to or focusing the dashboard tab
+  useEffect(() => {
+    if (!loggedInRoom) return;
+    const syncNow = () => {
+      if (document.visibilityState === 'visible') {
+        void loadDashboard(loggedInRoom);
+      }
+    };
+    const handleFocus = () => {
+      void loadDashboard(loggedInRoom);
+    };
+    document.addEventListener('visibilitychange', syncNow);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', syncNow);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [loggedInRoom, loadDashboard]);
+
+  // Lightweight optional last_seen heartbeat every 60 seconds while open (never auto-offlines on tab close)
   const isOpen = dashboard?.retailer.is_open ?? false;
   useEffect(() => {
     if (!loggedInRoom || !isOpen) return;
@@ -1699,12 +1718,6 @@ export function SellerApp() {
         new Date(a.order.created_at).getTime() -
         new Date(b.order.created_at).getTime()
     );
-  const getBuyerReceivedRemainingSec = (orderView: SellerOrderView) => {
-    if (effectiveNowMs <= 0) return 0;
-    const baseIso = orderView.order.accepted_at ?? orderView.order.created_at;
-    const unlockAtMs = new Date(baseIso).getTime() + BUYER_RECEIVED_FALLBACK_MS;
-    return Math.max(0, (unlockAtMs - effectiveNowMs) / 1000);
-  };
   const getPendingExpiresInSec = (orderView: SellerOrderView) =>
     effectiveNowMs > 0
       ? Math.max(
@@ -2084,7 +2097,7 @@ export function SellerApp() {
                       type="text"
                       required
                       maxLength={4}
-                      placeholder="e.g. 101A"
+                      placeholder="e.g. 714D"
                       value={roomInput}
                       onChange={(e) =>
                         setRoomInput(
@@ -2195,7 +2208,7 @@ export function SellerApp() {
                       type="text"
                       required
                       maxLength={4}
-                      placeholder="e.g. 101A"
+                      placeholder="e.g. 714D"
                       value={regRoom}
                       onChange={(e) =>
                         setRegRoom(
@@ -2259,7 +2272,7 @@ export function SellerApp() {
                       id="reg-reason"
                       type="text"
                       maxLength={140}
-                      placeholder="e.g. Late-night snacks, desserts & others in Room 101A"
+                      placeholder="e.g. Late-night snacks, desserts & others in Room 714D"
                       value={regReason}
                       onChange={(e) => setRegReason(e.target.value)}
                       className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
@@ -2451,11 +2464,11 @@ export function SellerApp() {
                       Room {retailer.room_number} — {retailer.seller_name}
                     </h1>
                     <p className="text-[11px] text-[var(--hd-text-secondary)]">
-                      Last heartbeat: {formatISTTime(retailer.last_seen)} •{' '}
                       {retailer.is_open
-                        ? 'Auto-heartbeat every 60s'
-                        : 'Heartbeat paused while closed'}{' '}
-                      • {realtimeConnected ? 'Realtime live' : 'Syncing'}
+                        ? 'Online 24/7 even if you close this tab (until you toggle STORE: CLOSED)'
+                        : 'Manually closed — toggle STORE: OPEN to accept orders'}{' '}
+                      • Last sync: {formatISTTime(retailer.last_seen)} •{' '}
+                      {realtimeConnected ? 'Realtime live' : 'Syncing'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2840,11 +2853,17 @@ export function SellerApp() {
                     {acceptedOrders.map((activeView, idx) => {
                       const activeOrderExpiresInSec =
                         getActiveOrderExpiresInSec(activeView);
-                      const buyerReceivedRemainingSec =
-                        getBuyerReceivedRemainingSec(activeView);
                       const isOrderBusy = Boolean(
                         busyOrderIds[activeView.order.id]
                       );
+                      const customerWhatsAppUrl = activeView.order.consumer_phone
+                        ? buildCustomerWhatsAppUrl({
+                            consumerPhone: activeView.order.consumer_phone,
+                            orderId: activeView.order.id,
+                            consumerRoom: activeView.order.consumer_room,
+                            totalPayableInr: activeView.order.total_payable_inr,
+                          })
+                        : null;
                       return (
                         <article
                           key={activeView.order.id}
@@ -2871,6 +2890,29 @@ export function SellerApp() {
                                   {activeView.order.consumer_room}
                                 </p>
                               )}
+                              {activeView.order.consumer_phone && (
+                                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+                                  <span className="font-bold text-[var(--hd-text)]">
+                                    Buyer Mobile:{' '}
+                                    <a
+                                      href={`tel:${activeView.order.consumer_phone}`}
+                                      className="font-mono font-black underline decoration-dotted underline-offset-2"
+                                    >
+                                      {activeView.order.consumer_phone}
+                                    </a>
+                                  </span>
+                                  {customerWhatsAppUrl && (
+                                    <a
+                                      href={customerWhatsAppUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center rounded-lg bg-[#0C831F]/10 px-2 py-0.5 text-[11px] font-extrabold text-[#0C831F] hover:bg-[#0C831F]/20 dark:bg-[#06B6D4]/15 dark:text-[#06B6D4]"
+                                    >
+                                      WhatsApp Buyer
+                                    </a>
+                                  )}
+                                </div>
+                              )}
                             </div>
                             <div className="text-right">
                               <p className="text-[11px] font-bold text-[var(--hd-text-secondary)]">
@@ -2878,22 +2920,6 @@ export function SellerApp() {
                                 <span className="font-mono font-black text-[var(--hd-text)]">
                                   {formatCountdown(activeOrderExpiresInSec)}
                                 </span>
-                              </p>
-                              <p className="text-[10px] font-semibold text-[var(--hd-text-secondary)]">
-                                {buyerReceivedRemainingSec > 0 ? (
-                                  <>
-                                    3m &quot;I received it&quot; in{' '}
-                                    <span className="font-mono font-bold">
-                                      {formatCountdown(
-                                        buyerReceivedRemainingSec
-                                      )}
-                                    </span>
-                                  </>
-                                ) : (
-                                  <span className="text-[#0C831F] dark:text-[#06B6D4]">
-                                    Buyer &quot;I received it&quot; unlocked (3m+)
-                                  </span>
-                                )}
                               </p>
                               <p className="text-lg font-black">
                                 Collect ₹{activeView.order.total_payable_inr}

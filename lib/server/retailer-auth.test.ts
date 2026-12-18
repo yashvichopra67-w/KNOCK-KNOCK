@@ -101,9 +101,9 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
   });
 
   it('signs and verifies room-scoped retailer JWTs and rejects tampered tokens', async () => {
-    const token = await signRetailerToken('101');
+    const token = await signRetailerToken('101A');
     const verified = await verifyRetailerToken(token);
-    expect(verified).toEqual({ room_number: '101' });
+    expect(verified).toEqual({ room_number: '101A' });
 
     const tampered = `${token.slice(0, -4)}xxxx`;
     expect(await verifyRetailerToken(tampered)).toBeNull();
@@ -113,14 +113,14 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const req = makeJsonRequest(
       'http://localhost:3000/api/retailer/login',
       'POST',
-      { room_number: '101', pin: '1111' },
+      { room_number: '101A', pin: '1111' },
       { 'x-forwarded-for': '10.0.0.5' }
     );
     const res = await retailerLoginPost(req);
     expect(res.status).toBe(200);
 
     const json = await res.json();
-    expect(json.retailer.room_number).toBe('101');
+    expect(json.retailer.room_number).toBe('101A');
     expect(json.retailer.pin_hash).toBeUndefined();
     expect(typeof json.realtime_token).toBe('string');
 
@@ -129,7 +129,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(cookie?.httpOnly).toBe(true);
 
     const verified = await verifyRetailerToken(cookie?.value);
-    expect(verified?.room_number).toBe('101');
+    expect(verified?.room_number).toBe('101A');
   });
 
   it('enforces 5 login attempts per 15 minutes per room/IP and returns 429 on 6th attempt', async () => {
@@ -137,7 +137,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       const req = makeJsonRequest(
         'http://localhost:3000/api/retailer/login',
         'POST',
-        { room_number: '101', pin: '0000' },
+        { room_number: '101A', pin: '0000' },
         { 'x-forwarded-for': '10.0.0.99' }
       );
       const res = await retailerLoginPost(req);
@@ -148,7 +148,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const blockedReq = makeJsonRequest(
       'http://localhost:3000/api/retailer/login',
       'POST',
-      { room_number: '101', pin: '1111' },
+      { room_number: '101A', pin: '1111' },
       { 'x-forwarded-for': '10.0.0.99' }
     );
     const blockedRes = await retailerLoginPost(blockedReq);
@@ -161,7 +161,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const otherIpSameRoom = makeJsonRequest(
       'http://localhost:3000/api/retailer/login',
       'POST',
-      { room_number: '101', pin: '1111' },
+      { room_number: '101A', pin: '1111' },
       { 'x-forwarded-for': '10.0.0.100' }
     );
     expect((await retailerLoginPost(otherIpSameRoom)).status).toBe(429);
@@ -170,7 +170,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const sameIpOtherRoom = makeJsonRequest(
       'http://localhost:3000/api/retailer/login',
       'POST',
-      { room_number: '204', pin: '2222' },
+      { room_number: '204B', pin: '2222' },
       { 'x-forwarded-for': '10.0.0.99' }
     );
     expect((await retailerLoginPost(sameIpOtherRoom)).status).toBe(429);
@@ -178,13 +178,13 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
 
   it('blocks unauthenticated and cross-room retailer route access', async () => {
     // 1. Unauthenticated access to /api/seller, /api/seller/stock, verify, fulfill -> 401
-    const unauthDash = new NextRequest('http://localhost:3000/api/seller?room_number=101');
+    const unauthDash = new NextRequest('http://localhost:3000/api/seller?room_number=101A');
     expect((await sellerDashboardGet(unauthDash)).status).toBe(401);
 
     const unauthStock = makeJsonRequest(
       'http://localhost:3000/api/seller/stock',
       'PUT',
-      { room_number: '101', product_id: 'maggi-2-min-masala', quantity: 5 }
+      { room_number: '101A', product_id: 'maggi-2-min-masala', quantity: 5 }
     );
     expect((await sellerStockPut(unauthStock)).status).toBe(401);
 
@@ -215,9 +215,9 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     ).toBe(401);
 
     // 2. Room 101 token attempting to access/mutate Room 204 -> 403 FORBIDDEN
-    const room101Token = await signRetailerToken('101');
+    const room101Token = await signRetailerToken('101A');
     const crossRoomDash = new NextRequest(
-      'http://localhost:3000/api/seller?room_number=204',
+      'http://localhost:3000/api/seller?room_number=204B',
       {
         headers: {
           cookie: `${RETAILER_COOKIE_NAME}=${room101Token}`,
@@ -238,7 +238,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const validRes = await sellerDashboardGet(validDash);
     expect(validRes.status).toBe(200);
     const validJson = await validRes.json();
-    expect(validJson.retailer.room_number).toBe('101');
+    expect(validJson.retailer.room_number).toBe('101A');
   });
 
   it('registers a new retailer via SMS OTP with optional name/pin, permanent session cookie, and enforces room uniqueness', async () => {
@@ -248,7 +248,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       {
         role: 'retailer',
         mode: 'register',
-        room_number: ' b605 ',
+        room_number: ' 605b ',
         phone_number: '9876543210',
       }
     );
@@ -256,7 +256,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(otpRes.status).toBe(200);
     const otpJson = await otpRes.json();
     expect(typeof otpJson.challenge_id).toBe('string');
-    expect(otpJson.room_number).toBe('B605');
+    expect(otpJson.room_number).toBe('605B');
     expect(otpJson.sms_sent).toBe(true);
     // Plaintext OTP must never be exposed in HTTP response
     expect(otpJson.dev_otp).toBeUndefined();
@@ -270,7 +270,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       'http://localhost:3000/api/retailer/register',
       'POST',
       {
-        room_number: 'b605',
+        room_number: '605b',
         upi_id: 'vikram605@upi',
         phone_number: '9876543210',
         otp: sentSms[0].otp,
@@ -282,8 +282,8 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(regRes.status).toBe(201);
 
     const regJson = await regRes.json();
-    expect(regJson.retailer.room_number).toBe('B605');
-    expect(regJson.retailer.seller_name).toBe('Room B605');
+    expect(regJson.retailer.room_number).toBe('605B');
+    expect(regJson.retailer.seller_name).toBe('Room 605B');
     expect(regJson.retailer.phone_number).toBe('+919876543210');
     expect(regJson.retailer.offers_delivery).toBe(true);
     expect(regJson.retailer.pin_hash).toBeUndefined();
@@ -293,7 +293,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(cookie?.httpOnly).toBe(true);
     expect(cookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
     expect(await verifyRetailerToken(cookie?.value)).toEqual({
-      room_number: 'B605',
+      room_number: '605B',
       phone_number: '+919876543210',
     });
 
@@ -315,7 +315,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
         role: 'retailer',
         mode: 'register',
-        room_number: 'B605',
+        room_number: '605B',
         phone_number: '9876543211',
       })
     );
@@ -329,7 +329,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
         role: 'retailer',
         mode: 'signin',
-        room_number: '101',
+        room_number: '101A',
         phone_number: '9800000101',
       })
     );
@@ -343,7 +343,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'POST',
         {
           challenge_id: signinOtpJson.challenge_id,
-          room_number: '101',
+          room_number: '101A',
           phone_number: '9800000101',
           otp: sentSms[1].otp,
         }
@@ -352,7 +352,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(verifyRetailerOtpRes.status).toBe(200);
     const verifyRetailerOtpJson = await verifyRetailerOtpRes.json();
     expect(verifyRetailerOtpJson.authenticated).toBe(true);
-    expect(verifyRetailerOtpJson.retailer.room_number).toBe('101');
+    expect(verifyRetailerOtpJson.retailer.room_number).toBe('101A');
     expect(verifyRetailerOtpJson.retailer.phone_number).toBe('+919800000101');
 
     // Verify register_retailer SQL RPC exists and enforces SECURITY DEFINER + bcrypt + room uniqueness
@@ -419,7 +419,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       {
         role: 'buyer',
         mode: 'register',
-        room_number: ' 611 ',
+        room_number: ' 611A ',
         phone_number: '9123456789',
       }
     );
@@ -436,7 +436,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
         role: 'buyer',
         mode: 'register',
-        room_number: '611',
+        room_number: '611A',
         phone_number: '9123456789',
       })
     );
@@ -452,7 +452,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
           'POST',
           {
             challenge_id: otpJson.challenge_id,
-            room_number: '611',
+            room_number: '611A',
             phone_number: '9123456789',
             otp: '000000',
           }
@@ -468,7 +468,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'POST',
         {
           challenge_id: otpJson.challenge_id,
-          room_number: '611',
+          room_number: '611A',
           phone_number: '9123456789',
           otp: sentSms[0].otp,
         }
@@ -481,7 +481,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
         role: 'buyer',
         mode: 'register',
-        room_number: '612',
+        room_number: '612B',
         phone_number: '9123456780',
       })
     );
@@ -494,7 +494,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'POST',
         {
           challenge_id: otpJson2.challenge_id,
-          room_number: '612',
+          room_number: '612B',
           phone_number: '9123456780',
           otp: sentSms[1].otp,
         }
@@ -504,14 +504,14 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const okJson = await okVerify.json();
     expect(okJson.authenticated).toBe(true);
     expect(okJson.consumer.phone_number).toBe('+919123456780');
-    expect(okJson.consumer.room_number).toBe('612');
+    expect(okJson.consumer.room_number).toBe('612B');
 
     const buyerCookie = okVerify.cookies.get(BUYER_COOKIE_NAME);
     expect(buyerCookie?.httpOnly).toBe(true);
     expect(buyerCookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
     const verifiedToken = await verifyBuyerToken(buyerCookie?.value);
     expect(verifiedToken?.phone_number).toBe('+919123456780');
-    expect(verifiedToken?.room_number).toBe('612');
+    expect(verifiedToken?.room_number).toBe('612B');
 
     // Subsequent /api/buyer visit with cookie stays logged in automatically
     const dashRes = await buyerGet(
@@ -523,14 +523,14 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const dashJson = await dashRes.json();
     expect(dashJson.authenticated).toBe(true);
     expect(dashJson.consumer.device_id).toBe(verifiedToken!.device_id);
-    expect(dashJson.consumer.room_number).toBe('612');
+    expect(dashJson.consumer.room_number).toBe('612B');
 
     // Different buyer claiming occupied room 612 receives "Room number not available"
     const occupiedRoomRes = await otpRequestPost(
       makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
         role: 'buyer',
         mode: 'register',
-        room_number: ' 612 ',
+        room_number: ' 612B ',
         phone_number: '9123456781',
       })
     );
@@ -545,7 +545,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest(
         'http://localhost:3000/api/retailer/login',
         'POST',
-        { room_number: '101', pin: '1111' },
+        { room_number: '101A', pin: '1111' },
         { 'x-forwarded-for': '10.0.1.1' }
       )
     );
@@ -553,7 +553,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest(
         'http://localhost:3000/api/retailer/login',
         'POST',
-        { room_number: '101', pin: '1111' },
+        { room_number: '101A', pin: '1111' },
         { 'x-forwarded-for': '10.0.1.2' }
       )
     );
@@ -573,7 +573,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest(
         'http://localhost:3000/api/seller/heartbeat',
         'POST',
-        { room_number: '101' },
+        { room_number: '101A' },
         { cookie: `${RETAILER_COOKIE_NAME}=${token2}` }
       )
     );
@@ -583,7 +583,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
 
     // Even if token1 was held before logout, both tokens are independent stateless room tokens
     expect(await verifyRetailerToken(token1)).toEqual({
-      room_number: '101',
+      room_number: '101A',
       phone_number: '+919800000101',
     });
 
@@ -612,20 +612,20 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
   it('allows room-number-only fast entry for already-registered rooms and rejects unregistered rooms', async () => {
     const entryRes = await retailerRoomEntryPost(
       makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
-        room_number: '101',
+        room_number: '101A',
       })
     );
     expect(entryRes.status).toBe(200);
     const entryJson = await entryRes.json();
     expect(entryJson.authenticated).toBe(true);
-    expect(entryJson.retailer.room_number).toBe('101');
+    expect(entryJson.retailer.room_number).toBe('101A');
     expect(entryJson.retailer.pin_hash).toBeUndefined();
     expect(typeof entryJson.realtime_token).toBe('string');
 
     const cookie = entryRes.cookies.get(RETAILER_COOKIE_NAME);
     expect(cookie?.httpOnly).toBe(true);
     expect(cookie?.maxAge).toBe(PERMANENT_SESSION_TTL_SECONDS);
-    expect((await verifyRetailerToken(cookie?.value))?.room_number).toBe('101');
+    expect((await verifyRetailerToken(cookie?.value))?.room_number).toBe('101A');
 
     const dashRes = await sellerDashboardGet(
       new NextRequest('http://localhost:3000/api/seller', {
@@ -633,12 +633,12 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       })
     );
     expect(dashRes.status).toBe(200);
-    expect((await dashRes.json()).retailer.room_number).toBe('101');
+    expect((await dashRes.json()).retailer.room_number).toBe('101A');
 
     // Unregistered room number is rejected with 404 RETAILER_NOT_FOUND
     const unknownRes = await retailerRoomEntryPost(
       makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
-        room_number: '999',
+        room_number: '888A',
       })
     );
     expect(unknownRes.status).toBe(404);
@@ -677,6 +677,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
         device_id: anonDeviceId,
         delivery_type: 'pickup',
+        consumer_phone: '9876543210',
         candidate_token: bundleJson.candidate_token,
         items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
       })
@@ -726,16 +727,9 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     );
     expect(revealedJson.active_order.secret_letter).toMatch(/^[AKPT]$/);
 
-    // Verify 3-min fallback handover route also accepts anon device_id cleanly (returns 425 TOO_EARLY before 3 min rather than 401)
-    const earlyReceivedRes = await orderReceivedPost(
-      makeJsonRequest(
-        `http://localhost:3000/api/orders/${actualOrder!.id}/received`,
-        'POST',
-        { device_id: anonDeviceId }
-      ),
-      { params: Promise.resolve({ id: actualOrder!.id }) }
-    );
-    expect(earlyReceivedRes.status).toBe(425);
+    // Receiver-side confirmation endpoint is disabled cleanly (410) in favor of seller handover verification
+    const removedReceivedRes = await orderReceivedPost();
+    expect(removedReceivedRes.status).toBe(410);
 
     // 5. Seller completes handover using the secret letter shown on the no-login buyer screen
     const verifyRes = await verifyHandoverPost(
@@ -765,6 +759,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
         device_id: 'unauth-dev-1',
         delivery_type: 'delivery',
+        consumer_phone: '9876543210',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
       })
     );
@@ -776,6 +771,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         device_id: 'unauth-dev-1',
         delivery_type: 'delivery',
         consumer_room: '615A',
+        consumer_phone: '9876543210',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
       })
     );
@@ -790,17 +786,17 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     // 1. Consumer claims Room 505
     const buyer505 = await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
       phone_number: '9888777666',
-      room_number: ' 505 ',
+      room_number: ' 505A ',
       display_name: 'Riya',
     });
-    expect(buyer505.room_number).toBe('505');
+    expect(buyer505.room_number).toBe('505A');
 
     // Consumer already bound to 505 entering a wrong room (506) gets Admin customer-service guidance
     const wrongRoomOtpRes = await otpRequestPost(
       makeJsonRequest('http://localhost:3000/api/auth/otp/request', 'POST', {
         role: 'buyer',
         mode: 'signin',
-        room_number: '506',
+        room_number: '506A',
         phone_number: '9888777666',
       })
     );
@@ -810,7 +806,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     // Another person trying to use consumer-owned room 505 on retailer room-entry is blocked
     const crossRoleEntry = await retailerRoomEntryPost(
       makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
-        room_number: '505',
+        room_number: '505A',
       })
     );
     expect(crossRoleEntry.status).toBe(400);
@@ -823,13 +819,13 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       buyer505.device_id,
       '+919888777666',
       undefined,
-      '505'
+      '505A'
     );
     const crossBuyerToSellerRes = await retailerRoomEntryPost(
       makeJsonRequest(
         'http://localhost:3000/api/retailer/room-entry',
         'POST',
-        { room_number: '101' },
+        { room_number: '101A' },
         { cookie: `${BUYER_COOKIE_NAME}=${buyer505Token}` }
       )
     );
@@ -850,16 +846,16 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
           action: 'admin_reassign_room',
           target_type: 'consumer',
           target_id: buyer505.device_id,
-          new_room_number: ' 509 ',
+          new_room_number: ' 509A ',
         },
         { cookie: adminCookie }
       )
     );
     expect(moveConsumerRes.status).toBe(200);
     const moveConsumerJson = await moveConsumerRes.json();
-    expect(moveConsumerJson.previous_room_number).toBe('505');
-    expect(moveConsumerJson.new_room_number).toBe('509');
-    expect(moveConsumerJson.consumer.room_number).toBe('509');
+    expect(moveConsumerJson.previous_room_number).toBe('505A');
+    expect(moveConsumerJson.new_room_number).toBe('509A');
+    expect(moveConsumerJson.consumer.room_number).toBe('509A');
 
     // Reassigning Retailer 101 -> 509 without release_conflicting_consumer fails cleanly
     const conflictMoveRes = await adminPost(
@@ -869,8 +865,8 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         {
           action: 'admin_reassign_room',
           target_type: 'retailer',
-          target_id: '101',
-          new_room_number: '509',
+          target_id: '101A',
+          new_room_number: '509A',
           release_conflicting_consumer: false,
         },
         { cookie: adminCookie }
@@ -900,29 +896,29 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         {
           action: 'admin_reassign_room',
           target_type: 'retailer',
-          target_id: '101',
-          new_room_number: '505',
+          target_id: '101A',
+          new_room_number: '505A',
         },
         { cookie: adminCookie }
       )
     );
     expect(moveRetailerRes.status).toBe(200);
     const moveRetailerJson = await moveRetailerRes.json();
-    expect(moveRetailerJson.previous_room_number).toBe('101');
-    expect(moveRetailerJson.new_room_number).toBe('505');
+    expect(moveRetailerJson.previous_room_number).toBe('101A');
+    expect(moveRetailerJson.new_room_number).toBe('505A');
 
     // Fast entry & PIN login now work for reassigned Room 505 and Room 101 is freed
     const reassignedEntryRes = await retailerRoomEntryPost(
       makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
-        room_number: '505',
+        room_number: '505A',
       })
     );
     expect(reassignedEntryRes.status).toBe(200);
-    expect((await reassignedEntryRes.json()).retailer.room_number).toBe('505');
+    expect((await reassignedEntryRes.json()).retailer.room_number).toBe('505A');
 
     const oldRoomEntryRes = await retailerRoomEntryPost(
       makeJsonRequest('http://localhost:3000/api/retailer/room-entry', 'POST', {
-        room_number: '101',
+        room_number: '101A',
       })
     );
     expect(oldRoomEntryRes.status).toBe(404);
@@ -945,7 +941,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
 
     // 1. Rejects invalid room_number formats
-    for (const badRoom of ['611', '012A', '101E', '12A', '6111A', 'ABC']) {
+    for (const badRoom of ['611', '714', '714E', '014A', '012A', '100A', '931B', '999D', '101E', '12A', '6111A', 'ABC']) {
       const badRes = await retailerRequestPost(
         makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
           room_number: badRoom,
@@ -1119,6 +1115,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         {
           device_id: 'retailer-mode-switch-dev',
           delivery_type: 'pickup',
+          consumer_phone: '9876543210',
           items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
         },
         { cookie: `${RETAILER_COOKIE_NAME}=${setupCookie}` }
@@ -1271,7 +1268,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'POST',
         {
           action: 'update_retailer',
-          room_number: '101',
+          room_number: '101A',
           seller_name: 'Aarav Store',
           upi_id: 'invalid-upi-no-at',
         },
@@ -1286,7 +1283,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'POST',
         {
           action: 'update_retailer',
-          room_number: '101',
+          room_number: '101A',
           seller_name: 'Aarav Night Mart',
           upi_id: 'aarav101@okaxis',
           is_open: true,
@@ -1344,7 +1341,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       )
     ).json();
     const r101 = adminReload.retailers.find(
-      (r: { room_number: string }) => r.room_number === '101'
+      (r: { room_number: string }) => r.room_number === '101A'
     );
     expect(r101.seller_name).toBe('Aarav Night Mart');
     expect(r101.upi_id).toBe('aarav101@okaxis');
@@ -1357,7 +1354,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     // 3. Retailer logs in and saves settings + stock/price updates via /api/seller/settings & /api/seller/stock
     const loginRes = await retailerLoginPost(
       makeJsonRequest('http://localhost:3000/api/retailer/login', 'POST', {
-        room_number: '101',
+        room_number: '101A',
         pin: '1111',
       })
     );
@@ -1369,7 +1366,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'http://localhost:3000/api/seller/settings',
         'PATCH',
         {
-          room_number: '101',
+          room_number: '101A',
           seller_name: '   ',
         },
         { cookie: retailerCookie }
@@ -1382,7 +1379,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'http://localhost:3000/api/seller/settings',
         'PATCH',
         {
-          room_number: '101',
+          room_number: '101A',
           seller_name: 'Room 101 Express',
           upi_id: 'express101@upi',
           is_open: true,
@@ -1398,7 +1395,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         'http://localhost:3000/api/seller/stock',
         'PUT',
         {
-          room_number: '101',
+          room_number: '101A',
           product_id: addProdJson.product.id,
           quantity: 7,
           price_inr: 22,
@@ -1411,7 +1408,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     // Reload seller dashboard & admin dashboard to confirm persistence across views
     const sellerDash = await (
       await sellerDashboardGet(
-        new NextRequest('http://localhost:3000/api/seller?room_number=101', {
+        new NextRequest('http://localhost:3000/api/seller?room_number=101A', {
           headers: { cookie: retailerCookie },
         })
       )
@@ -1433,7 +1430,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
       )
     ).json();
     const r101After = adminAfterSellerSave.retailers.find(
-      (r: { room_number: string }) => r.room_number === '101'
+      (r: { room_number: string }) => r.room_number === '101A'
     );
     expect(r101After.seller_name).toBe('Room 101 Express');
     expect(r101After.upi_id).toBe('express101@upi');
@@ -1446,7 +1443,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     // Register a consumer so both retailers and consumers appear in account_directory
     await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
       phone_number: '9666111222',
-      room_number: '619',
+      room_number: '619A',
       display_name: 'Nikhil Buyer',
     });
 
@@ -1471,14 +1468,14 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     }>;
     expect(Array.isArray(directory)).toBe(true);
     const r101Dir = directory.find(
-      (d) => d.role === 'retailer' && d.room_number === '101'
+      (d) => d.role === 'retailer' && d.room_number === '101A'
     );
     expect(r101Dir).toBeDefined();
     expect(r101Dir?.phone_number).toBe('+919800000101');
     expect(r101Dir?.pin_used).toBe('1111');
 
     const c619Dir = directory.find(
-      (d) => d.role === 'consumer' && d.room_number === '619'
+      (d) => d.role === 'consumer' && d.room_number === '619A'
     );
     expect(c619Dir).toBeDefined();
     expect(c619Dir?.phone_number).toBe('+919666111222');
@@ -1498,8 +1495,8 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
         {
           action: 'admin_save_account',
           target_type: 'retailer',
-          target_id: '101',
-          new_room_number: '101',
+          target_id: '101A',
+          new_room_number: '101A',
           phone_number: '9888777666',
           credit_balance_inr: 15,
           unpaid_dues_inr: 3,
@@ -1518,7 +1515,7 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     // Retailer can now log in using the updated PIN (7531)
     const loginNewPinRes = await retailerLoginPost(
       makeJsonRequest('http://localhost:3000/api/retailer/login', 'POST', {
-        room_number: '101',
+        room_number: '101A',
         pin: '7531',
       })
     );

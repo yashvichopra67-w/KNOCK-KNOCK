@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { EngineError } from '@/lib/engine';
+import {
+  EngineError,
+  normalizeConsumerOrderPhone,
+  normalizeRoomNumber,
+} from '@/lib/engine';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
 import {
@@ -23,12 +27,12 @@ export async function POST(req: NextRequest) {
     const loggedInRetailerRoom = authRetailer?.room_number?.trim() || null;
 
     const engine = getEngine();
-    const effectiveConsumerRoom: string | null =
+    const rawConsumerRoom: string | null =
       typeof body.consumer_room === 'string' && body.consumer_room.trim()
         ? body.consumer_room.trim()
         : loggedInRetailerRoom;
 
-    if (body.delivery_type === 'delivery' && !effectiveConsumerRoom) {
+    if (body.delivery_type === 'delivery' && !rawConsumerRoom) {
       return NextResponse.json(
         {
           error: 'Room number is required for Room-to-Room Service.',
@@ -37,6 +41,18 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+
+    const effectiveConsumerRoom: string | null = rawConsumerRoom
+      ? normalizeRoomNumber(rawConsumerRoom)
+      : null;
+
+    const rawConsumerPhone =
+      typeof body.consumer_phone === 'string' && body.consumer_phone.trim()
+        ? body.consumer_phone.trim()
+        : typeof body.phone_number === 'string' && body.phone_number.trim()
+          ? body.phone_number.trim()
+          : '';
+    const effectiveConsumerPhone = normalizeConsumerOrderPhone(rawConsumerPhone);
 
     const excludedRooms = loggedInRetailerRoom ? [loggedInRetailerRoom] : [];
 
@@ -55,7 +71,7 @@ export async function POST(req: NextRequest) {
     const explicitTarget =
       typeof body.target_retailer_room === 'string' &&
       body.target_retailer_room.trim()
-        ? body.target_retailer_room.trim()
+        ? normalizeRoomNumber(body.target_retailer_room)
         : null;
     const candidateRoom = explicitTarget
       ? null
@@ -70,6 +86,7 @@ export async function POST(req: NextRequest) {
         items: body.items,
         delivery_type: body.delivery_type,
         consumer_room: effectiveConsumerRoom,
+        consumer_phone: effectiveConsumerPhone,
         excluded_rooms: excludedRooms,
         target_retailer_room: explicitTarget ?? candidateRoom,
       });
@@ -87,6 +104,7 @@ export async function POST(req: NextRequest) {
           items: body.items,
           delivery_type: body.delivery_type,
           consumer_room: effectiveConsumerRoom,
+          consumer_phone: effectiveConsumerPhone,
           excluded_rooms: excludedRooms,
           target_retailer_room: null,
         });

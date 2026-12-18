@@ -56,7 +56,7 @@ describe('Master Catalog & Seed Data', () => {
       products,
       retailers: [
         {
-          room_number: '101',
+          room_number: '101A',
           seller_name: 'Test',
           upi_id: 'test@upi',
           is_open: true,
@@ -72,7 +72,7 @@ describe('Master Catalog & Seed Data', () => {
       ],
     });
     for (const p of products) {
-      expect(await repo.getStockItem('101', p.id)).toBe(0);
+      expect(await repo.getStockItem('101A', p.id)).toBe(0);
     }
   });
 
@@ -127,15 +127,16 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
     // Room 101 has Maggi (8) + Amul Kool (3); Room 204 & 308 do not have both with delivery.
     const view = await engine.placeOrder({
       device_id: 'dev-1',
+      consumer_phone: '9876543210',
       delivery_type: 'delivery',
-      consumer_room: '505',
+      consumer_room: '505A',
       items: [
         { product_id: 'maggi-2-min-masala', quantity: 2 },
         { product_id: 'amul-kool-milk', quantity: 1 },
       ],
     });
 
-    expect(view.order.retailer_room).toBe('101');
+    expect(view.order.retailer_room).toBe('101A');
     expect(view.order.delivery_fee_inr).toBe(5);
     expect(view.order.subtotal_inr).toBe(75);
     expect(view.order.total_payable_inr).toBe(80);
@@ -144,17 +145,17 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
     expect(view.secret_letter).toBeNull();
 
     // Seller accepts -> becomes active and secret letter is revealed to buyer
-    await engine.acceptOrderBySeller(view.order.id, '101');
+    await engine.acceptOrderBySeller(view.order.id, '101A');
     const buyerDash = await engine.getBuyerDashboardData('dev-1');
     expect(buyerDash.active_order?.order.status).toBe('active');
     expect(['A', 'K', 'P', 'T']).toContain(buyerDash.active_order?.secret_letter);
 
     // Stock decremented atomically
-    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(6);
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(2);
+    expect(await repo.getStockItem('101A', 'maggi-2-min-masala')).toBe(6);
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(2);
 
     // Commission NOT charged on placement; streak NOT incremented on placement
-    const r101 = await repo.getRetailerByRoom('101');
+    const r101 = await repo.getRetailerByRoom('101A');
     expect(r101?.unpaid_dues_inr).toBe(0);
     expect(r101?.last_assigned_at).toBe(new Date(BASE_TIME).toISOString());
     const dev = await repo.getConsumerDevice('dev-1');
@@ -162,59 +163,88 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
     expect(dev?.recent_seller_rooms).toEqual([]);
   });
 
-  it('allows concurrent orders in the same open room while filtering stale heartbeat (>3m), frozen dues (>=20), closed_until, delivery support, and consumer_room', async () => {
+  it('allows concurrent orders in the same open room and stays online even after >3m without heartbeat until manually closed or frozen', async () => {
     const clock = createClock();
     const repo = createSeededRepository(new Date(clock.now()).toISOString());
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
-    // Place an active order in Room 101 (amul-kool-milk stock starts > 1)
+    // Place an active order in Room 101A (amul-kool-milk stock starts > 1)
     const orderA = await engine.placeOrder({
       device_id: 'dev-a',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    await engine.acceptOrderBySeller(orderA.order.id, '101');
+    await engine.acceptOrderBySeller(orderA.order.id, '101A');
 
-    // Room 101 is NOT locked by an active order; a second buyer can also order from Room 101
+    // Room 101A is NOT locked by an active order; a second buyer can also order from Room 101A
     const orderB = await engine.placeOrder({
       device_id: 'dev-b',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    expect(orderB.order.retailer_room).toBe('101');
+    expect(orderB.order.retailer_room).toBe('101A');
 
-    // For Maggi, Room 204 has oldest last_assigned_at (null) so round-robin picks Room 204
+    // For Maggi, Room 204B has oldest last_assigned_at (null) so round-robin picks Room 204B
     const second = await engine.placeOrder({
       device_id: 'dev-b2',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
-      consumer_room: '999',
+      consumer_room: '888A',
       items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
     });
-    expect(second.order.retailer_room).toBe('204');
+    expect(second.order.retailer_room).toBe('204B');
 
-    // Consumer in room 308 cannot be routed to room 308
-    await engine.updateRetailerStock('101', 'red-bull-250ml', 2);
-    // Complete 101 order first (after 3m buyer fallback)
+    // Consumer in room 308C cannot be routed to room 308C
+    await engine.updateRetailerStock('101A', 'red-bull-250ml', 2);
+    // Complete 101A order via seller handover code verification
     clock.advanceMinutes(3);
     const devADash = await engine.getBuyerDashboardData('dev-a');
-    await engine.completeOrderByBuyer(devADash.active_order!.order.id, 'dev-a');
-    // Refresh heartbeats so 3m TTL doesn't expire sellers
-    await engine.heartbeatRetailer('101');
-    await engine.heartbeatRetailer('308');
+    await engine.verifyHandover(
+      devADash.active_order!.order.id,
+      '101A',
+      devADash.active_order!.secret_letter!
+    );
 
     const redBullOrder = await engine.placeOrder({
       device_id: 'dev-c',
+      consumer_phone: '9876543210',
       delivery_type: 'delivery',
-      consumer_room: '308',
+      consumer_room: '308C',
       items: [{ product_id: 'red-bull-250ml', quantity: 1 }],
     });
-    expect(redBullOrder.order.retailer_room).toBe('101');
+    expect(redBullOrder.order.retailer_room).toBe('101A');
 
-    // Advance 4 minutes without heartbeat -> all rooms exceed 3m last_seen -> ineligible
-    clock.advanceMinutes(4);
+    // Advance 2 hours with ZERO heartbeats (tab closed): stores MUST remain Online & orderable!
+    clock.advanceMinutes(120);
+    const catalogAfterTabClosed = await engine.getPublicCatalogSummary();
+    expect(catalogAfterTabClosed.online_sellers_count).toBeGreaterThanOrEqual(3);
+
+    const lateOrder = await engine.placeOrder({
+      device_id: 'dev-late',
+      consumer_phone: '9876543210',
+      delivery_type: 'pickup',
+      items: [{ product_id: 'oreo-biscuit-pack', quantity: 1 }],
+    });
+    expect(['101A', '308C']).toContain(lateOrder.order.retailer_room);
+
+    // Retailer reopening dashboard immediately sees the pending order that arrived while tab was closed
+    const reopenDash = await engine.getSellerDashboardData(
+      lateOrder.order.retailer_room
+    );
+    expect(
+      reopenDash.active_orders.some((o) => o.order.id === lateOrder.order.id)
+    ).toBe(true);
+
+    // Only manual closure (is_open: false) takes a room offline
+    await engine.updateRetailerSettings('101A', { is_open: false });
+    await engine.updateRetailerSettings('204B', { is_open: false });
+    await engine.updateRetailerSettings('308C', { is_open: false });
     await expect(
       engine.placeOrder({
         device_id: 'dev-d',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'oreo-biscuit-pack', quantity: 1 }],
       })
@@ -230,6 +260,7 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
     try {
       await engine.placeOrder({
         device_id: 'dev-split',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [
           { product_id: 'amul-kool-milk', quantity: 1 },
@@ -250,7 +281,7 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
     const clock = createClock();
     const repo = new InMemoryRepository({
       products: createInitialProducts(),
-      retailers: ['101', '102', '103'].map((room) => ({
+      retailers: ['101A', '102B', '103C'].map((room) => ({
         room_number: room,
         seller_name: `Seller ${room}`,
         upi_id: `${room}@upi`,
@@ -264,7 +295,7 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
         last_assigned_at: null,
         completed_orders_count: 0,
       })),
-      stock: ['101', '102', '103'].map((room) => ({
+      stock: ['101A', '102B', '103C'].map((room) => ({
         retailer_room: room,
         product_id: 'tedhe-medhe',
         quantity: 10,
@@ -276,7 +307,7 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
           strikes_count: 0,
           last_strike_at: null,
           frozen_until: null,
-          recent_seller_rooms: ['101', '102'],
+          recent_seller_rooms: ['101A', '102B'],
           refusal_timestamps: [],
         },
       ],
@@ -286,21 +317,22 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
     // Only 103 is outside recent_seller_rooms -> must pick 103
     const o1 = await engine.placeOrder({
       device_id: 'dev-rot',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
     });
-    expect(o1.order.retailer_room).toBe('103');
-    await engine.acceptOrderBySeller(o1.order.id, '103');
+    expect(o1.order.retailer_room).toBe('103C');
+    await engine.acceptOrderBySeller(o1.order.id, '103C');
     const o1Dash = await engine.getBuyerDashboardData('dev-rot');
     await engine.verifyHandover(
       o1.order.id,
-      '103',
+      '103C',
       o1Dash.active_order!.secret_letter!
     );
 
-    // Now recent_seller_rooms is ['101', '102', '103'].
+    // Now recent_seller_rooms is ['101A', '102B', '103C'].
     // Make 102 have the oldest last_assigned_at (null) vs 101 (t+1s) and 103 (t).
-    const r101 = await repo.getRetailerByRoom('101');
+    const r101 = await repo.getRetailerByRoom('101A');
     await repo.upsertRetailer({
       ...r101!,
       last_assigned_at: new Date(clock.now() + 1000).toISOString(),
@@ -308,11 +340,12 @@ describe('Single-Seller Multi-Item Routing & Dual Lock', () => {
 
     const o2 = await engine.placeOrder({
       device_id: 'dev-rot',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
     });
     // Fallback picks oldest last_assigned_at -> 102 (null)
-    expect(o2.order.retailer_room).toBe('102');
+    expect(o2.order.retailer_room).toBe('102B');
   });
 });
 
@@ -325,22 +358,23 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
     // Room 308 starts with credit_balance_inr = 2, unpaid_dues_inr = 0 (204 has offers_delivery = false)
     const view = await engine.placeOrder({
       device_id: 'dev-handover',
+      consumer_phone: '9876543210',
       delivery_type: 'delivery',
-      consumer_room: '501',
+      consumer_room: '501A',
       items: [{ product_id: 'single-line-notebook', quantity: 1 }],
     });
-    expect(view.order.retailer_room).toBe('308');
-    await engine.acceptOrderBySeller(view.order.id, '308');
+    expect(view.order.retailer_room).toBe('308C');
+    await engine.acceptOrderBySeller(view.order.id, '308C');
     const dash = await engine.getBuyerDashboardData('dev-handover');
     const secret = dash.active_order!.secret_letter!;
 
-    const result = await engine.verifyHandover(view.order.id, '308', secret);
+    const result = await engine.verifyHandover(view.order.id, '308C', secret);
     expect(result.verified).toBe(true);
     expect(result.order.status).toBe('completed');
     expect(result.consumer?.current_streak).toBe(1);
-    expect(result.consumer?.recent_seller_rooms).toEqual(['308']);
+    expect(result.consumer?.recent_seller_rooms).toEqual(['308C']);
 
-    const r308 = await repo.getRetailerByRoom('308');
+    const r308 = await repo.getRetailerByRoom('308C');
     expect(r308?.completed_orders_count).toBe(1);
     expect(r308?.credit_balance_inr).toBe(1);
     expect(r308?.unpaid_dues_inr).toBe(0);
@@ -353,21 +387,22 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
 
     const view = await engine.placeOrder({
       device_id: 'dev-wrong',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    await engine.acceptOrderBySeller(view.order.id, '101');
+    await engine.acceptOrderBySeller(view.order.id, '101A');
     const dash = await engine.getBuyerDashboardData('dev-wrong');
     const secret = dash.active_order!.secret_letter!;
     const wrongLetter = secret === 'A' ? 'K' : 'A';
 
-    const tap1 = await engine.verifyHandover(view.order.id, '101', wrongLetter);
+    const tap1 = await engine.verifyHandover(view.order.id, '101A', wrongLetter);
     expect(tap1.verified).toBe(false);
     expect(tap1.wrong_attempts).toBe(1);
     expect(tap1.is_flagged).toBe(false);
     expect(tap1.remaining_attempts).toBe(1);
 
-    const tap2 = await engine.verifyHandover(view.order.id, '101', wrongLetter);
+    const tap2 = await engine.verifyHandover(view.order.id, '101A', wrongLetter);
     expect(tap2.verified).toBe(false);
     expect(tap2.wrong_attempts).toBe(2);
     expect(tap2.is_flagged).toBe(true);
@@ -375,39 +410,49 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
 
     // 3rd attempt (even with correct letter) is blocked
     await expect(
-      engine.verifyHandover(view.order.id, '101', secret)
+      engine.verifyHandover(view.order.id, '101A', secret)
     ).rejects.toMatchObject({ code: 'KEYPAD_LOCKED' });
   });
 
-  it('allows buyer "I received it" only after 3 minutes and produces identical completion effects', async () => {
+  it('disables receiver-side "I received it" confirmation and completes orders via seller handover verification with ₹1 commission and +1 streak', async () => {
     const clock = createClock();
     const repo = createSeededRepository(new Date(clock.now()).toISOString());
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     const view = await engine.placeOrder({
       device_id: 'dev-buyer-complete',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    await engine.acceptOrderBySeller(view.order.id, '101');
+    await engine.acceptOrderBySeller(view.order.id, '101A');
 
-    clock.advanceMinutes(2);
+    clock.advanceMinutes(4);
     await expect(
       engine.completeOrderByBuyer(view.order.id, 'dev-buyer-complete')
-    ).rejects.toMatchObject({ code: 'TOO_EARLY' });
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
 
-    clock.advanceMinutes(1); // 3 minutes elapsed
-    const res = await engine.completeOrderByBuyer(
+    const buyerDash = await engine.getBuyerDashboardData('dev-buyer-complete');
+    const res = await engine.verifyHandover(
       view.order.id,
-      'dev-buyer-complete'
+      '101A',
+      buyerDash.active_order!.secret_letter!
     );
+    expect(res.verified).toBe(true);
     expect(res.order.status).toBe('completed');
-    expect(res.consumer.current_streak).toBe(1);
-    expect(res.consumer.recent_seller_rooms).toEqual(['101']);
+    expect(res.consumer?.current_streak).toBe(1);
+    expect(res.consumer?.recent_seller_rooms).toEqual(['101A']);
 
-    const r101 = await repo.getRetailerByRoom('101');
+    const r101 = await repo.getRetailerByRoom('101A');
     expect(r101?.unpaid_dues_inr).toBe(1);
     expect(r101?.completed_orders_count).toBe(1);
+
+    const buyerUi = readFileSync(
+      resolve(process.cwd(), 'components/BuyerApp.tsx'),
+      'utf8'
+    );
+    expect(buyerUi).not.toContain('I received it');
+    expect(buyerUi).not.toContain('I got the product');
   });
 
   it('auto-expires orders after 20 minutes, restores stock, releases lock, and charges ₹0 / no streak change', async () => {
@@ -417,18 +462,19 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
 
     await engine.placeOrder({
       device_id: 'dev-exp',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 2 }],
     });
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(1);
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(1);
 
     clock.advanceMinutes(20);
     const expired = await engine.expireStaleOrders();
     expect(expired).toHaveLength(1);
     expect(expired[0].status).toBe('expired');
 
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
-    const r101 = await repo.getRetailerByRoom('101');
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(3);
+    const r101 = await repo.getRetailerByRoom('101A');
     expect(r101?.unpaid_dues_inr).toBe(0);
     const dev = await repo.getConsumerDevice('dev-exp');
     expect(dev?.current_streak).toBe(0);
@@ -441,6 +487,7 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
 
     const req1 = await engine.placeOrder({
       device_id: 'dev-pending-5m',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
@@ -451,8 +498,8 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
 
     // Still visible and actionable at 4m59s
     clock.advanceMinutes(4);
-    await engine.heartbeatRetailer('101');
-    const sellerBeforeExpiry = await engine.getSellerDashboardData('101');
+    await engine.heartbeatRetailer('101A');
+    const sellerBeforeExpiry = await engine.getSellerDashboardData('101A');
     expect(sellerBeforeExpiry.active_order?.order.id).toBe(req1.order.id);
     expect(sellerBeforeExpiry.active_order?.order.status).toBe(
       'pending_confirmation'
@@ -465,9 +512,9 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
     );
     expect(cancelled.order.status).toBe('cancelled_buyer');
     expect(cancelled.consumer.strikes_count).toBe(0);
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(3);
 
-    const sellerAfterCancel = await engine.getSellerDashboardData('101');
+    const sellerAfterCancel = await engine.getSellerDashboardData('101A');
     expect(sellerAfterCancel.active_order).toBeNull();
     expect(sellerAfterCancel.recent_orders[0]?.order.status).toBe(
       'cancelled_buyer'
@@ -476,6 +523,7 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
     // Second request expires after 5 minutes (300s) if unaccepted
     const req2 = await engine.placeOrder({
       device_id: 'dev-pending-5m',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
@@ -483,7 +531,7 @@ describe('Handover Verification, Fallbacks & Expiry', () => {
     clock.advanceMinutes(5);
     const expired = await engine.expireStaleOrders();
     expect(expired.some((o) => o.id === req2.order.id)).toBe(true);
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(3);
   });
 });
 
@@ -507,38 +555,39 @@ describe('Refusals, Rerouting & Buyer Cancellations', () => {
     // Both 101 and 204 have Maggi + Tedhe Medhe; give 101 older/null last_assigned_at -> picks 101 first
     const first = await engine.placeOrder({
       device_id: 'dev-reroute',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [
         { product_id: 'maggi-2-min-masala', quantity: 1 },
         { product_id: 'tedhe-medhe', quantity: 1 },
       ],
     });
-    expect(first.order.retailer_room).toBe('101');
-    await engine.acceptOrderBySeller(first.order.id, '101');
+    expect(first.order.retailer_room).toBe('101A');
+    await engine.acceptOrderBySeller(first.order.id, '101A');
 
-    const refusal = await engine.refuseOrderBySeller(first.order.id, '101');
+    const refusal = await engine.refuseOrderBySeller(first.order.id, '101A');
     expect(refusal.refused_order.status).toBe('refused_seller');
     expect(refusal.penalty_applied_inr).toBe(10);
     // Stock set to 0 on failing seller (never restore phantom stock)
-    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(0);
-    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(0);
+    expect(await repo.getStockItem('101A', 'maggi-2-min-masala')).toBe(0);
+    expect(await repo.getStockItem('101A', 'tedhe-medhe')).toBe(0);
 
     // Flat ₹10 penalty added to unpaid_dues_inr; ₹0 commission and completed_orders_count stays 0
-    const r101 = await repo.getRetailerByRoom('101');
+    const r101 = await repo.getRetailerByRoom('101A');
     expect(r101?.unpaid_dues_inr).toBe(10);
     expect(r101?.credit_balance_inr).toBe(0);
     expect(r101?.completed_orders_count).toBe(0);
     expect(refusal.retailer?.unpaid_dues_inr).toBe(10);
 
     // Rerouted to 204 with rerouted_from_order_id link and no buyer streak penalty
-    expect(refusal.rerouted_order?.order.retailer_room).toBe('204');
+    expect(refusal.rerouted_order?.order.retailer_room).toBe('204B');
     expect(refusal.rerouted_order?.order.rerouted_from_order_id).toBe(
       first.order.id
     );
     const dev = await repo.getConsumerDevice('dev-reroute');
     expect(dev?.current_streak).toBe(3);
 
-    const logs = await repo.listSellerRefusalLogs('101');
+    const logs = await repo.listSellerRefusalLogs('101A');
     expect(logs).toHaveLength(1);
     expect(logs[0].penalty_inr).toBe(10);
     expect(logs[0].reason).toBe('out_of_stock');
@@ -552,65 +601,69 @@ describe('Refusals, Rerouting & Buyer Cancellations', () => {
     // 1. Declining while pending_acceptance restores stock and charges ₹0 penalty
     const pendingOrder = await engine.placeOrder({
       device_id: 'dev-pending-decline',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    expect(pendingOrder.order.retailer_room).toBe('101');
+    expect(pendingOrder.order.retailer_room).toBe('101A');
     const pendingDecline = await engine.refuseOrderBySeller(
       pendingOrder.order.id,
-      '101'
+      '101A'
     );
     expect(pendingDecline.penalty_applied_inr).toBe(0);
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
-    expect((await repo.getRetailerByRoom('101'))?.unpaid_dues_inr).toBe(0);
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(3);
+    expect((await repo.getRetailerByRoom('101A'))?.unpaid_dues_inr).toBe(0);
 
     // 2. Room 308 starts with credit_balance_inr = 2, unpaid_dues_inr = 0.
     // After accepting and refusing as out-of-stock: ₹2 deducted from credit -> 0, remaining ₹8 added to dues -> 8.
     const o308 = await engine.placeOrder({
       device_id: 'dev-credit-penalty',
+      consumer_phone: '9876543210',
       delivery_type: 'delivery',
-      consumer_room: '501',
+      consumer_room: '501A',
       items: [{ product_id: 'single-line-notebook', quantity: 1 }],
     });
-    expect(o308.order.retailer_room).toBe('308');
-    await engine.acceptOrderBySeller(o308.order.id, '308');
-    const ref308 = await engine.refuseOrderBySeller(o308.order.id, '308');
+    expect(o308.order.retailer_room).toBe('308C');
+    await engine.acceptOrderBySeller(o308.order.id, '308C');
+    const ref308 = await engine.refuseOrderBySeller(o308.order.id, '308C');
     expect(ref308.penalty_applied_inr).toBe(10);
     expect(ref308.retailer?.credit_balance_inr).toBe(0);
     expect(ref308.retailer?.unpaid_dues_inr).toBe(8);
     expect(ref308.retailer?.is_frozen).toBe(false);
 
     // 3. Room 204 starts with unpaid_dues_inr = 5; bump to 10 so one ₹10 penalty pushes dues to 20 -> frozen!
-    const r204Init = await repo.getRetailerByRoom('204');
+    const r204Init = await repo.getRetailerByRoom('204B');
     await repo.upsertRetailer({ ...r204Init!, unpaid_dues_inr: 10 });
-    await engine.updateRetailerSettings('101', { is_open: false });
-    await engine.updateRetailerSettings('308', { is_open: false });
+    await engine.updateRetailerSettings('101A', { is_open: false });
+    await engine.updateRetailerSettings('308C', { is_open: false });
 
     const o204 = await engine.placeOrder({
       device_id: 'dev-freeze-penalty',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'red-bull-250ml', quantity: 1 }],
     });
-    expect(o204.order.retailer_room).toBe('204');
-    await engine.acceptOrderBySeller(o204.order.id, '204');
+    expect(o204.order.retailer_room).toBe('204B');
+    await engine.acceptOrderBySeller(o204.order.id, '204B');
 
-    const ref204 = await engine.refuseOrderBySeller(o204.order.id, '204');
+    const ref204 = await engine.refuseOrderBySeller(o204.order.id, '204B');
     expect(ref204.penalty_applied_inr).toBe(10);
     expect(ref204.retailer?.unpaid_dues_inr).toBe(20);
     expect(ref204.retailer?.is_frozen).toBe(true);
 
     // Room 204 is now frozen and excluded from future place_order routing even with fresh stock
-    await engine.updateRetailerStock('204', 'red-bull-250ml', 5);
+    await engine.updateRetailerStock('204B', 'red-bull-250ml', 5);
     await expect(
       engine.placeOrder({
         device_id: 'dev-after-freeze',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'red-bull-250ml', quantity: 1 }],
       })
     ).rejects.toMatchObject({ code: 'NO_ELIGIBLE_RETAILER' });
 
     // Settling dues in /admin unfreezes Room 204
-    const settled204 = await engine.settleRetailerDues('204');
+    const settled204 = await engine.settleRetailerDues('204B');
     expect(settled204.unpaid_dues_inr).toBe(0);
     expect(settled204.is_frozen).toBe(false);
   });
@@ -621,11 +674,12 @@ describe('Refusals, Rerouting & Buyer Cancellations', () => {
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     // Make 308 also have Maggi + Tedhe Medhe so there are 3 rooms
-    await engine.updateRetailerStock('308', 'maggi-2-min-masala', 5);
-    await engine.updateRetailerStock('308', 'tedhe-medhe', 5);
+    await engine.updateRetailerStock('308C', 'maggi-2-min-masala', 5);
+    await engine.updateRetailerStock('308C', 'tedhe-medhe', 5);
 
     const order1 = await engine.placeOrder({
       device_id: 'dev-silent',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [
         { product_id: 'maggi-2-min-masala', quantity: 1 },
@@ -640,8 +694,8 @@ describe('Refusals, Rerouting & Buyer Cancellations', () => {
     ).rejects.toMatchObject({ code: 'TOO_EARLY' });
 
     clock.advanceMinutes(1); // 5 minutes elapsed; refresh heartbeats for other rooms
-    await engine.heartbeatRetailer('204');
-    await engine.heartbeatRetailer('308');
+    await engine.heartbeatRetailer('204B');
+    await engine.heartbeatRetailer('308C');
 
     const res1 = await engine.reportSellerNotResponding(
       order1.order.id,
@@ -687,42 +741,45 @@ describe('Refusals, Rerouting & Buyer Cancellations', () => {
 
     const o1 = await engine.placeOrder({
       device_id: 'dev-cancel',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 2 }],
     });
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(1);
-    await engine.acceptOrderBySeller(o1.order.id, '101');
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(1);
+    await engine.acceptOrderBySeller(o1.order.id, '101A');
 
     const c1 = await engine.cancelOrderByBuyer(o1.order.id, 'dev-cancel');
     expect(c1.order.status).toBe('cancelled_buyer');
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(3);
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(3);
     expect(c1.consumer.current_streak).toBe(0);
     expect(c1.consumer.strikes_count).toBe(1);
     expect(c1.consumer.frozen_until).toBeNull();
 
     // Advance 25 hours -> old strike expires
     clock.advanceHours(25);
-    await engine.heartbeatRetailer('101');
+    await engine.heartbeatRetailer('101A');
 
     const o2 = await engine.placeOrder({
       device_id: 'dev-cancel',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    await engine.acceptOrderBySeller(o2.order.id, '101');
+    await engine.acceptOrderBySeller(o2.order.id, '101A');
     const c2 = await engine.cancelOrderByBuyer(o2.order.id, 'dev-cancel');
     expect(c2.consumer.strikes_count).toBe(1);
     expect(c2.consumer.frozen_until).toBeNull();
 
     // Second strike within 24h freezes device for 24h
     clock.advanceHours(2);
-    await engine.heartbeatRetailer('101');
+    await engine.heartbeatRetailer('101A');
     const o3 = await engine.placeOrder({
       device_id: 'dev-cancel',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    await engine.acceptOrderBySeller(o3.order.id, '101');
+    await engine.acceptOrderBySeller(o3.order.id, '101A');
     const c3 = await engine.cancelOrderByBuyer(o3.order.id, 'dev-cancel');
     expect(c3.consumer.strikes_count).toBe(2);
     expect(c3.consumer.frozen_until).not.toBeNull();
@@ -730,6 +787,7 @@ describe('Refusals, Rerouting & Buyer Cancellations', () => {
     await expect(
       engine.placeOrder({
         device_id: 'dev-cancel',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
       })
@@ -754,8 +812,8 @@ describe('20-Order Streak Rewards & Seller ₹10 Credit', () => {
     });
 
     // Only keep room 204 open (204 has unpaid_dues_inr = 5, credit_balance_inr = 0, and Tedhe Medhe in stock)
-    await engine.updateRetailerSettings('101', { is_open: false });
-    await engine.updateRetailerSettings('308', { is_open: false });
+    await engine.updateRetailerSettings('101A', { is_open: false });
+    await engine.updateRetailerSettings('308C', { is_open: false });
 
     const { claim, consumer } = await engine.claimStreakReward(
       'dev-reward',
@@ -763,11 +821,11 @@ describe('20-Order Streak Rewards & Seller ₹10 Credit', () => {
     );
     expect(consumer.current_streak).toBe(0);
     expect(claim.gift_type).toBe('Tedhe Medhe');
-    expect(claim.assigned_retailer_room).toBe('204');
+    expect(claim.assigned_retailer_room).toBe('204B');
     expect(claim.status).toBe('pending');
     expect(claim.fulfilled_at).toBeNull();
 
-    const fulfilled = await engine.fulfillRewardClaim(claim.id, '204');
+    const fulfilled = await engine.fulfillRewardClaim(claim.id, '204B');
     expect(fulfilled.claim.status).toBe('fulfilled');
     expect(fulfilled.claim.fulfilled_at).not.toBeNull();
     // Dues were ₹5 -> reduced to ₹0, remaining ₹5 added to credit_balance_inr
@@ -783,58 +841,61 @@ describe('Admin Controls, Refusal Flagging & Seller Auth', () => {
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     // Authenticate seller 101 with valid vs invalid PIN
-    await expect(engine.authenticateRetailer('101', '0000')).rejects.toMatchObject({
+    await expect(engine.authenticateRetailer('101A', '0000')).rejects.toMatchObject({
       code: 'INVALID_CREDENTIALS',
     });
-    const authOk = await engine.authenticateRetailer('101', '1111');
-    expect(authOk.room_number).toBe('101');
+    const authOk = await engine.authenticateRetailer('101A', '1111');
+    expect(authOk.room_number).toBe('101A');
     expect(authOk.is_frozen).toBe(false);
 
     // Log 3 refusals for room 204 across 3 orders (close 308 temporarily so all 3 route to 204;
     // settle dues if 204 hits the ₹20 freeze cap after the 2nd ₹10 penalty)
-    await engine.updateRetailerSettings('308', { is_open: false });
+    await engine.updateRetailerSettings('308C', { is_open: false });
     for (let i = 0; i < 3; i++) {
-      await engine.updateRetailerStock('204', 'red-bull-250ml', 2);
+      await engine.updateRetailerStock('204B', 'red-bull-250ml', 2);
       const o = await engine.placeOrder({
         device_id: `dev-ref-${i}`,
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'red-bull-250ml', quantity: 1 }],
       });
-      expect(o.order.retailer_room).toBe('204');
-      await engine.acceptOrderBySeller(o.order.id, '204');
-      const refRes = await engine.refuseOrderBySeller(o.order.id, '204');
+      expect(o.order.retailer_room).toBe('204B');
+      await engine.acceptOrderBySeller(o.order.id, '204B');
+      const refRes = await engine.refuseOrderBySeller(o.order.id, '204B');
       if (refRes.retailer?.is_frozen) {
-        await engine.settleRetailerDues('204');
+        await engine.settleRetailerDues('204B');
       }
     }
-    await engine.updateRetailerSettings('308', { is_open: true });
+    await engine.updateRetailerSettings('308C', { is_open: true });
 
     // Also test explicit closed_until blocks routing until timestamp passes
-    await engine.updateRetailerStock('101', 'amul-kool-milk', 5);
+    await engine.updateRetailerStock('101A', 'amul-kool-milk', 5);
     await engine.setRetailerClosedUntil(
-      '101',
+      '101A',
       new Date(clock.now() + 60 * 60 * 1000).toISOString()
     );
     await expect(
       engine.placeOrder({
         device_id: 'dev-closed-check',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
       })
     ).rejects.toMatchObject({ code: 'NO_ELIGIBLE_RETAILER' });
 
     clock.advanceHours(2);
-    await engine.heartbeatRetailer('101');
+    await engine.heartbeatRetailer('101A');
     const reopened = await engine.placeOrder({
       device_id: 'dev-closed-check',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    expect(reopened.order.retailer_room).toBe('101');
+    expect(reopened.order.retailer_room).toBe('101A');
 
     // Verify admin flags seller 204 with >=3 refusals in 24h
     const admin = await engine.getAdminDashboardData();
-    const r204 = admin.retailers.find((r) => r.room_number === '204');
+    const r204 = admin.retailers.find((r) => r.room_number === '204B');
     expect(r204?.refusals_last_24h).toBe(3);
     expect(r204?.is_flagged_high_refusals).toBe(true);
   });
@@ -851,7 +912,7 @@ describe('Admin Controls, Refusal Flagging & Seller Auth', () => {
       name: 'Cup Noodles Veg',
       category: 'snacks',
       uniform_price_inr: 45,
-      created_by_room: '101',
+      created_by_room: '101A',
     });
     expect(selfServe.is_active).toBe(true);
     expect(selfServe.needs_admin_audit).toBe(false);
@@ -876,29 +937,29 @@ describe('Admin Controls, Refusal Flagging & Seller Auth', () => {
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     const created = await engine.registerRetailer({
-      room_number: '502',
+      room_number: '502B',
       seller_name: 'Ananya',
       upi_id: 'ananya502@upi',
       pin: '5678',
       offers_delivery: true,
     });
-    expect(created.room_number).toBe('502');
+    expect(created.room_number).toBe('502B');
     expect(created.offers_delivery).toBe(true);
     expect(created.unpaid_dues_inr).toBe(0);
 
     // Authenticates cleanly across devices using Room + PIN
-    const authed = await engine.authenticateRetailer('502', '5678');
+    const authed = await engine.authenticateRetailer('502B', '5678');
     expect(authed.seller_name).toBe('Ananya');
 
     // Initial stock has all master catalog items at 0
-    const dash = await engine.getSellerDashboardData('502');
+    const dash = await engine.getSellerDashboardData('502B');
     expect(dash.products.length).toBeGreaterThanOrEqual(15);
     expect(dash.products.every((p) => p.quantity === 0)).toBe(true);
 
     // Duplicate room registration is rejected
     await expect(
       engine.registerRetailer({
-        room_number: '502',
+        room_number: '502B',
         seller_name: 'Duplicate',
         upi_id: 'dup@upi',
         pin: '9999',
@@ -914,11 +975,12 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     // Set Room 101 stock of amul-kool-milk to 1 (only Room 101 stocks amul-kool-milk among open sellers)
-    await engine.updateRetailerStock('101', 'amul-kool-milk', 1);
+    await engine.updateRetailerStock('101A', 'amul-kool-milk', 1);
 
     const [r1, r2] = await Promise.allSettled([
       engine.placeOrder({
         device_id: 'dev-race-1',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [
           { product_id: 'amul-kool-milk', quantity: 1 },
@@ -927,6 +989,7 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
       }),
       engine.placeOrder({
         device_id: 'dev-race-2',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [
           { product_id: 'amul-kool-milk', quantity: 1 },
@@ -939,17 +1002,19 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const rejected = [r1, r2].filter((r) => r.status === 'rejected');
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(0);
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(0);
 
     // Concurrent same-device orders across different rooms must also reject the second
     const [s1, s2] = await Promise.allSettled([
       engine.placeOrder({
         device_id: 'dev-same-device',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
       }),
       engine.placeOrder({
         device_id: 'dev-same-device',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
       }),
@@ -969,19 +1034,20 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     // Only Room 412 (frozen, dues = 20) is open with cadbury-dairy-milk-10 if we close 101
-    await engine.updateRetailerSettings('101', { is_open: false });
-    await engine.updateRetailerSettings('412', { is_open: true });
+    await engine.updateRetailerSettings('101A', { is_open: false });
+    await engine.updateRetailerSettings('412D', { is_open: true });
 
     await expect(
       engine.placeOrder({
         device_id: 'dev-frozen-check',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'cadbury-dairy-milk-10', quantity: 1 }],
       })
     ).rejects.toMatchObject({ code: 'NO_ELIGIBLE_RETAILER' });
 
     // Settle dues in admin -> Room 412 unfreezes and becomes eligible
-    const settled = await engine.settleRetailerDues('412');
+    const settled = await engine.settleRetailerDues('412D');
     expect(settled.is_frozen).toBe(false);
     expect(settled.unpaid_dues_inr).toBe(0);
 
@@ -989,8 +1055,9 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     await expect(
       engine.placeOrder({
         device_id: 'dev-self-412',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
-        consumer_room: ' 412 ',
+        consumer_room: ' 412d ',
         items: [{ product_id: 'cadbury-dairy-milk-10', quantity: 1 }],
       })
     ).rejects.toMatchObject({ code: 'NO_ELIGIBLE_RETAILER' });
@@ -998,11 +1065,12 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     // Different buyer room succeeds and routes to 412
     const order = await engine.placeOrder({
       device_id: 'dev-other-room',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
-      consumer_room: '505',
+      consumer_room: '505A',
       items: [{ product_id: 'cadbury-dairy-milk-10', quantity: 1 }],
     });
-    expect(order.order.retailer_room).toBe('412');
+    expect(order.order.retailer_room).toBe('412D');
   });
 
   it('isolates pin_hash, order_secrets.letter, and consumer_devices from anon & authenticated direct access in SQL schema & RPCs', () => {
@@ -1087,7 +1155,7 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     await expect(
-      engine.createRetailerProduct('101', {
+      engine.createRetailerProduct('101A', {
         name: 'Legacy Drink',
         category: 'drinks' as unknown as ProductCategory,
         price_inr: 25,
@@ -1102,7 +1170,7 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
       })
     ).rejects.toThrow(/snacks, others, desserts/i);
 
-    const createdDessert = await engine.createRetailerProduct('101', {
+    const createdDessert = await engine.createRetailerProduct('101A', {
       name: 'Brownie Bite',
       category: 'desserts',
       price_inr: 35,
@@ -1169,14 +1237,14 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
     clock.advanceMinutes(7);
 
-    const loggedRetailer = await engine.authenticateRetailer('101', '1111');
+    const loggedRetailer = await engine.authenticateRetailer('101A', '1111');
     expect(loggedRetailer.last_login_at).toBe(
       new Date(clock.now()).toISOString()
     );
 
     const loggedConsumer = await engine.registerBuyerWithPhone({
       phone_number: '9123456789',
-      room_number: '515',
+      room_number: '515A',
     });
     expect(loggedConsumer.last_login_at).toBe(
       new Date(clock.now()).toISOString()
@@ -1270,9 +1338,10 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     await engine.removeProductByAdmin('tedhe-medhe');
     expect(await repo.getProductById('tedhe-medhe')).toBeNull();
 
-    await engine.updateRetailerStock('101', added.id, 3);
+    await engine.updateRetailerStock('101A', added.id, 3);
     await engine.placeOrder({
       device_id: 'dev-delete-check',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: added.id, quantity: 1 }],
     });
@@ -1318,25 +1387,26 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     // Room 101 exclusively holds amul-kool-milk; give it stock 2 and maggi stock 3
-    await engine.updateRetailerStock('101', 'amul-kool-milk', 2);
-    await engine.updateRetailerStock('101', 'maggi-2-min-masala', 3);
+    await engine.updateRetailerStock('101A', 'amul-kool-milk', 2);
+    await engine.updateRetailerStock('101A', 'maggi-2-min-masala', 3);
     // Take Room 204 offline so all maggi/amul-kool orders route to Room 101
-    await engine.updateRetailerSettings('204', { is_open: false });
+    await engine.updateRetailerSettings('204B', { is_open: false });
 
     // Order 1: Buyer A orders 1 Amul Kool -> Room 101 accepts it (status = active)
     const order1 = await engine.placeOrder({
       device_id: 'dev-concurrent-1',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    expect(order1.order.retailer_room).toBe('101');
-    await engine.acceptOrderBySeller(order1.order.id, '101');
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(1);
+    expect(order1.order.retailer_room).toBe('101A');
+    await engine.acceptOrderBySeller(order1.order.id, '101A');
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(1);
 
     // Catalog must NOT mark Room 101 busy while Order 1 is active
     const catalogWhileActive = await engine.getPublicCatalogSummary();
     const amulListing = catalogWhileActive.listings.find(
-      (l) => l.retailer_room === '101' && l.product_id === 'amul-kool-milk'
+      (l) => l.retailer_room === '101A' && l.product_id === 'amul-kool-milk'
     );
     expect(amulListing?.is_busy).toBe(false);
     expect(amulListing?.quantity).toBe(1);
@@ -1344,16 +1414,18 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     // Order 2: Buyer B orders remaining 1 Amul Kool from Room 101 while Order 1 is active
     const order2 = await engine.placeOrder({
       device_id: 'dev-concurrent-2',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    expect(order2.order.retailer_room).toBe('101');
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(0);
+    expect(order2.order.retailer_room).toBe('101A');
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(0);
 
     // Now Amul Kool stock is 0 -> unavailable for Order 3, even though Room 101 is open
     await expect(
       engine.placeOrder({
         device_id: 'dev-concurrent-3',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
       })
@@ -1362,29 +1434,31 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     // Meanwhile, Maggi still has stock 3 in Room 101 -> Order 3 for Maggi succeeds concurrently!
     const order3 = await engine.placeOrder({
       device_id: 'dev-concurrent-3',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
     });
-    expect(order3.order.retailer_room).toBe('101');
+    expect(order3.order.retailer_room).toBe('101A');
 
     // Seller dashboard lists all 3 concurrent open orders (1 active + 2 pending_acceptance)
-    const sellerDash = await engine.getSellerDashboardData('101');
+    const sellerDash = await engine.getSellerDashboardData('101A');
     expect(sellerDash.active_orders).toHaveLength(3);
     expect(sellerDash.active_orders.map((o) => o.order.id).sort()).toEqual(
       [order1.order.id, order2.order.id, order3.order.id].sort()
     );
 
     // Declining pending Order 2 restores Amul Kool stock to 1 so a new order can buy it
-    await engine.refuseOrderBySeller(order2.order.id, '101');
-    expect(await repo.getStockItem('101', 'amul-kool-milk')).toBe(1);
+    await engine.refuseOrderBySeller(order2.order.id, '101A');
+    expect(await repo.getStockItem('101A', 'amul-kool-milk')).toBe(1);
 
     const order4 = await engine.placeOrder({
       device_id: 'dev-concurrent-4',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
     });
-    expect(order4.order.retailer_room).toBe('101');
-    await engine.acceptOrderBySeller(order4.order.id, '101');
+    expect(order4.order.retailer_room).toBe('101A');
+    await engine.acceptOrderBySeller(order4.order.id, '101A');
 
     // Scoped handover verification: 2 wrong taps on order1 lock ONLY order1, not order4
     const dev1Dash = await engine.getBuyerDashboardData('dev-concurrent-1');
@@ -1392,10 +1466,10 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const wrongLetter1 = (['A', 'K', 'P', 'T'] as const).find(
       (l) => l !== dev1Dash.active_order!.secret_letter
     )!;
-    await engine.verifyHandover(order1.order.id, '101', wrongLetter1);
+    await engine.verifyHandover(order1.order.id, '101A', wrongLetter1);
     const lockRes = await engine.verifyHandover(
       order1.order.id,
-      '101',
+      '101A',
       wrongLetter1
     );
     expect(lockRes.is_flagged).toBe(true);
@@ -1403,17 +1477,18 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     // Order 4 still verifies cleanly with its own secret_letter
     const okRes = await engine.verifyHandover(
       order4.order.id,
-      '101',
+      '101A',
       dev4Dash.active_order!.secret_letter!
     );
     expect(okRes.verified).toBe(true);
     expect(okRes.order.status).toBe('completed');
 
     // Manually taking Room 101 offline hides it from new orders
-    await engine.updateRetailerSettings('101', { is_open: false });
+    await engine.updateRetailerSettings('101A', { is_open: false });
     await expect(
       engine.placeOrder({
         device_id: 'dev-concurrent-5',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
       })
@@ -1426,21 +1501,22 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     // Only Room 101 open, with 3 Tedhe Medhe in stock
-    await engine.updateRetailerSettings('204', { is_open: false });
-    await engine.updateRetailerStock('101', 'tedhe-medhe', 3);
+    await engine.updateRetailerSettings('204B', { is_open: false });
+    await engine.updateRetailerStock('101A', 'tedhe-medhe', 3);
 
     // At T=0: Order A (Room-to-Room delivery, qty 1) arrives
     const orderA = await engine.placeOrder({
       device_id: 'dev-timer-a',
+      consumer_phone: '9876543210',
       delivery_type: 'delivery',
-      consumer_room: '501',
+      consumer_room: '501A',
       items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
     });
-    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(2);
+    expect(await repo.getStockItem('101A', 'tedhe-medhe')).toBe(2);
 
     // Advance 2m: Retailer accepts Order A (its 20m active timer starts at T+2m -> T+22m)
     clock.advanceMinutes(2);
-    const acceptedA = await engine.acceptOrderBySeller(orderA.order.id, '101');
+    const acceptedA = await engine.acceptOrderBySeller(orderA.order.id, '101A');
     expect(acceptedA.order.status).toBe('active');
     expect(
       new Date(acceptedA.order.expires_at).getTime() -
@@ -1450,15 +1526,17 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     // At T+2m: Order B (Self-Pickup, qty 2) arrives concurrently while Order A is active
     const orderB = await engine.placeOrder({
       device_id: 'dev-timer-b',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'tedhe-medhe', quantity: 2 }],
     });
-    expect(orderB.order.retailer_room).toBe('101');
+    expect(orderB.order.retailer_room).toBe('101A');
     // Stock is now 0 -> Order C requesting 1 more cannot over-commit and returns clear reservation message
-    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(0);
+    expect(await repo.getStockItem('101A', 'tedhe-medhe')).toBe(0);
     await expect(
       engine.placeOrder({
         device_id: 'dev-timer-c',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
       })
@@ -1475,24 +1553,25 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     expect(buyerBDashPending.active_order?.retailer_phone).toBeNull();
     expect(buyerBDashPending.active_order?.retailer_name).toBe('');
 
-    // At T+4m (2m after Order A accepted): "I received it" is still TOO_EARLY (needs 3m)
+    // Receiver-side confirmation is disabled; Order A stays active across 5m without buyer confirmation
     clock.advanceMinutes(2);
     await expect(
       engine.completeOrderByBuyer(orderA.order.id, 'dev-timer-a')
-    ).rejects.toMatchObject({ code: 'TOO_EARLY' });
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
 
     // At T+7m (5m since Order B placed, 5m since Order A accepted):
     // Order B expires after 5m and restores ONLY its 2 units; Order A stays active!
     clock.advanceMinutes(3);
-    const sellerDash = await engine.getSellerDashboardData('101');
+    const sellerDash = await engine.getSellerDashboardData('101A');
     expect(sellerDash.active_orders).toHaveLength(1);
     expect(sellerDash.active_orders[0].order.id).toBe(orderA.order.id);
-    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(2);
+    expect(await repo.getStockItem('101A', 'tedhe-medhe')).toBe(2);
 
-    // Order A's 3-minute "I received it" fallback is now unlocked and completes cleanly
-    const completedA = await engine.completeOrderByBuyer(
+    // Seller completes Order A via handover verification cleanly
+    const completedA = await engine.verifyHandover(
       orderA.order.id,
-      'dev-timer-a'
+      '101A',
+      buyerADash.active_order!.secret_letter!
     );
     expect(completedA.order.status).toBe('completed');
 
@@ -1513,28 +1592,31 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
 
     // Accepting 2nd order while 1st order is active leaves BOTH active independently,
     // and simultaneous Promise.all arrivals for multiple consumers all persist in active_orders.
-    await engine.updateRetailerStock('101', 'tedhe-medhe', 6);
+    await engine.updateRetailerStock('101A', 'tedhe-medhe', 6);
     const [sim1, sim2, sim3] = await Promise.all([
       engine.placeOrder({
         device_id: 'dev-sim-1',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
       }),
       engine.placeOrder({
         device_id: 'dev-sim-2',
+        consumer_phone: '9876543210',
         delivery_type: 'delivery',
-        consumer_room: '502',
+        consumer_room: '502B',
         items: [{ product_id: 'tedhe-medhe', quantity: 2 }],
       }),
       engine.placeOrder({
         device_id: 'dev-sim-3',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'tedhe-medhe', quantity: 1 }],
       }),
     ]);
-    expect(await repo.getStockItem('101', 'tedhe-medhe')).toBe(2);
+    expect(await repo.getStockItem('101A', 'tedhe-medhe')).toBe(2);
 
-    const dashAllPending = await engine.getSellerDashboardData('101');
+    const dashAllPending = await engine.getSellerDashboardData('101A');
     const pendingSimIds = dashAllPending.active_orders
       .filter((v) => v.order.status === 'pending_confirmation')
       .map((v) => v.order.id);
@@ -1542,9 +1624,9 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
       expect.arrayContaining([sim1.order.id, sim2.order.id, sim3.order.id])
     );
 
-    await engine.acceptOrderBySeller(sim1.order.id, '101');
-    await engine.acceptOrderBySeller(sim2.order.id, '101');
-    const dashBothActive = await engine.getSellerDashboardData('101');
+    await engine.acceptOrderBySeller(sim1.order.id, '101A');
+    await engine.acceptOrderBySeller(sim2.order.id, '101A');
+    const dashBothActive = await engine.getSellerDashboardData('101A');
     const activeIds = dashBothActive.active_orders
       .filter((v) => v.order.status === 'active')
       .map((v) => v.order.id);
@@ -1576,39 +1658,43 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     const engine = new HostelDropEngine({ repository: repo, now: clock.now });
 
     // Take Room 204 offline and give Room 101 stock = 10 of Maggi 2-Min Masala
-    await engine.updateRetailerSettings('204', { is_open: false });
-    await engine.updateRetailerStock('101', 'maggi-2-min-masala', 10);
+    await engine.updateRetailerSettings('204B', { is_open: false });
+    await engine.updateRetailerStock('101A', 'maggi-2-min-masala', 10);
 
     // 4 different consumers simultaneously order 2 units each of the exact same product (total = 8)
     const batch = await Promise.all([
       engine.placeOrder({
         device_id: 'dev-same-sku-1',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
       }),
       engine.placeOrder({
         device_id: 'dev-same-sku-2',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
       }),
       engine.placeOrder({
         device_id: 'dev-same-sku-3',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
       }),
       engine.placeOrder({
         device_id: 'dev-same-sku-4',
+        consumer_phone: '9876543210',
         delivery_type: 'delivery',
-        consumer_room: '509',
+        consumer_room: '509A',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
       }),
     ]);
 
     expect(batch).toHaveLength(4);
     for (const view of batch) {
-      expect(view.order.retailer_room).toBe('101');
+      expect(view.order.retailer_room).toBe('101A');
     }
-    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(2);
+    expect(await repo.getStockItem('101A', 'maggi-2-min-masala')).toBe(2);
 
     // Catalog still shows Room 101 eligible with 2 left in stock (never blocked as busy)
     const summary = await engine.getPublicCatalogSummary();
@@ -1622,8 +1708,9 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     await expect(
       engine.placeOrder({
         device_id: 'dev-same-sku-5',
+        consumer_phone: '9876543210',
         delivery_type: 'pickup',
-        target_retailer_room: '101',
+        target_retailer_room: '101A',
         items: [{ product_id: 'maggi-2-min-masala', quantity: 3 }],
       })
     ).rejects.toMatchObject({
@@ -1633,15 +1720,16 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
 
     // Cancelling Consumer 1's pending order releases its 2 units back (2 -> 4), so Consumer 5's 3-unit order now succeeds
     await engine.cancelOrderByBuyer(batch[0].order.id, 'dev-same-sku-1');
-    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(4);
+    expect(await repo.getStockItem('101A', 'maggi-2-min-masala')).toBe(4);
 
     const fifthOrder = await engine.placeOrder({
       device_id: 'dev-same-sku-5',
+      consumer_phone: '9876543210',
       delivery_type: 'pickup',
       items: [{ product_id: 'maggi-2-min-masala', quantity: 3 }],
     });
-    expect(fifthOrder.order.retailer_room).toBe('101');
-    expect(await repo.getStockItem('101', 'maggi-2-min-masala')).toBe(1);
+    expect(fifthOrder.order.retailer_room).toBe('101A');
+    expect(await repo.getStockItem('101A', 'maggi-2-min-masala')).toBe(1);
 
     const migration0017 = readFileSync(
       resolve(
@@ -1653,5 +1741,45 @@ describe('Critical Edge Cases: Concurrency, Frozen Unlock, Self-Routing & RLS Is
     expect(migration0017).toContain('DROP INDEX IF EXISTS public.idx_orders_one_active_per_retailer');
     expect(migration0017).toContain('Only %s left in stock');
     expect(migration0017).toContain('pending_confirmation');
+  });
+
+  it('enforces strict 101A–930D uppercase room numbers everywhere and verifies 0018/0019 SQL migrations', async () => {
+    const { normalizeRoomNumber, isValidRoomNumber } = await import('./crypto');
+    expect(normalizeRoomNumber(' 714d ')).toBe('714D');
+    expect(normalizeRoomNumber('101a')).toBe('101A');
+    expect(normalizeRoomNumber('930d')).toBe('930D');
+    expect(isValidRoomNumber('714D')).toBe(true);
+    expect(isValidRoomNumber('101A')).toBe(true);
+    expect(isValidRoomNumber('930D')).toBe(true);
+
+    for (const invalid of ['714', '714E', '014A', '100A', '931B', '999D', '12A', '7141A']) {
+      expect(isValidRoomNumber(invalid)).toBe(false);
+      expect(() => normalizeRoomNumber(invalid)).toThrow(
+        'Enter a valid 4-character room number: 101–930 followed by A, B, C, or D (e.g., 714D).'
+      );
+    }
+
+    const migration0018 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0018_strict_room_number_101_930_abcd.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0018).toContain('_is_valid_room_number');
+    expect(migration0018).toContain('retailers_room_number_check');
+    expect(migration0018).toContain('UPPER(btrim(room_number))'.toLowerCase());
+
+    const migration0019 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0019_persistent_online_no_heartbeat_expiry.sql'
+      ),
+      'utf8'
+    );
+    expect(migration0019).toContain('get_catalog_availability');
+    expect(migration0019).toContain('_place_order_core');
+    expect(migration0019).toContain('claim_streak_reward');
+    expect(migration0019).not.toContain("interval '3 minutes'");
   });
 });

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { normalizeRoomNumber } from '@/lib/engine';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
 import {
@@ -13,7 +14,9 @@ export async function POST(req: NextRequest) {
     const challengeId = String(body.challenge_id ?? '').trim();
     const phoneNumber = String(body.phone_number ?? '').trim();
     const roomNumber =
-      typeof body.room_number === 'string' ? body.room_number.trim() : undefined;
+      typeof body.room_number === 'string' && body.room_number.trim()
+        ? normalizeRoomNumber(body.room_number)
+        : undefined;
     const displayName =
       typeof body.name === 'string'
         ? body.name.trim()

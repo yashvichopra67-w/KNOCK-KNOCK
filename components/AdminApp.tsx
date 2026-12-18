@@ -21,7 +21,6 @@ import {
   PRODUCT_CATEGORIES,
   PRODUCT_CATEGORY_LABELS,
   RETAILER_FREEZE_DUES_THRESHOLD_INR,
-  RETAILER_HEARTBEAT_TTL_MS,
   RETAILER_OUT_OF_STOCK_PENALTY_INR,
   RETAILER_ROOM_FORMAT_HINT,
   RETAILER_ROOM_REGEX,
@@ -586,9 +585,7 @@ export function AdminApp({
         r.is_open &&
         !r.is_frozen &&
         (r.closed_until === null ||
-          (nowMs > 0 && new Date(r.closed_until).getTime() <= nowMs)) &&
-        (nowMs === 0 ||
-          nowMs - new Date(r.last_seen).getTime() <= RETAILER_HEARTBEAT_TTL_MS)
+          (nowMs > 0 && new Date(r.closed_until).getTime() <= nowMs))
     ).length ?? 0;
 
   const activeOrdersCount =
@@ -685,11 +682,24 @@ export function AdminApp({
     const draft = directoryDrafts[rowKey];
     if (!draft) return;
 
+    const normalizedNewRoom = draft.room_number.trim().toUpperCase();
+    if (
+      (entry.role === 'retailer' || normalizedNewRoom.length > 0) &&
+      !RETAILER_ROOM_REGEX.test(normalizedNewRoom)
+    ) {
+      setScopedFeedback(`directory:${rowKey}`, {
+        state: 'error',
+        text: RETAILER_ROOM_FORMAT_HINT,
+      });
+      setStatusMsg({ type: 'error', text: RETAILER_ROOM_FORMAT_HINT });
+      return;
+    }
+
     const payload: Record<string, unknown> = {
       action: 'admin_save_account',
       target_type: entry.role,
       target_id: entry.id,
-      new_room_number: draft.room_number.trim(),
+      new_room_number: normalizedNewRoom,
       phone_number: draft.phone_number.trim() || null,
       release_conflicting_consumer: releaseConflictingConsumer,
     };
@@ -1074,23 +1084,27 @@ export function AdminApp({
                                 <div className="space-y-1">
                                   <input
                                     type="text"
+                                    maxLength={4}
                                     value={draft.room_number}
                                     onChange={(e) =>
                                       setDirectoryDrafts((prev) => ({
                                         ...prev,
                                         [rowKey]: {
                                           ...draft,
-                                          room_number: e.target.value,
+                                          room_number: e.target.value
+                                            .replace(/\s+/g, '')
+                                            .toUpperCase()
+                                            .slice(0, 4),
                                         },
                                       }))
                                     }
                                     aria-label={`Room number for ${entry.display_name}`}
                                     placeholder={
                                       entry.role === 'retailer'
-                                        ? 'Room (e.g. 101)'
-                                        : 'Room or blank'
+                                        ? 'Room (e.g. 714D)'
+                                        : '714D or blank'
                                     }
-                                    className="w-28 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-bg)] px-2 py-1 font-mono text-xs font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                                    className="w-28 rounded-lg border border-[var(--hd-border)] bg-[var(--hd-bg)] px-2 py-1 font-mono text-xs font-bold uppercase outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
                                   />
                                   <p className="text-[10px] font-bold text-[var(--hd-text-secondary)]">
                                     {entry.role === 'retailer'
@@ -2174,7 +2188,7 @@ export function AdminApp({
                             <input
                               type="text"
                               maxLength={4}
-                              placeholder="New room (e.g. 101A)"
+                              placeholder="New room (e.g. 714D)"
                               aria-label={`New room for ${entry.displayName}`}
                               value={draftVal}
                               onChange={(e) =>

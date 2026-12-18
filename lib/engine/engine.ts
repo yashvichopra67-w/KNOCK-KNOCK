@@ -2,7 +2,6 @@ import {
   BUYER_FREEZE_DURATION_MS,
   BUYER_FREEZE_STRIKE_THRESHOLD,
   BUYER_NOT_RESPONDING_FALLBACK_MS,
-  BUYER_RECEIVED_FALLBACK_MS,
   BUYER_REFUSAL_WINDOW_MS,
   COMMISSION_PER_UNIT_INR,
   DELIVERY_FEE_INR,
@@ -15,7 +14,6 @@ import {
   PICKUP_FEE_INR,
   RECENT_SELLER_ROOMS_LIMIT,
   RETAILER_FREEZE_DUES_THRESHOLD_INR,
-  RETAILER_HEARTBEAT_TTL_MS,
   RETAILER_OUT_OF_STOCK_PENALTY_INR,
   REWARD_SELLER_CREDIT_INR,
   ROOM_ID_ALREADY_EXISTS_MESSAGE,
@@ -34,6 +32,7 @@ import {
   generateId,
   generateOtpCode,
   hashPin,
+  normalizeConsumerOrderPhone,
   normalizePhoneNumber,
   normalizeRetailerApplicationRoom,
   normalizeRoomNumber,
@@ -280,9 +279,6 @@ export class HostelDropEngine {
     if (!retailer.is_open) return false;
     if (isRetailerFrozen(retailer, nowMs)) return false;
     if (retailer.closed_until !== null && toMs(retailer.closed_until) > nowMs) {
-      return false;
-    }
-    if (nowMs - toMs(retailer.last_seen) > RETAILER_HEARTBEAT_TTL_MS) {
       return false;
     }
     if (options.excludedRooms.has(retailer.room_number)) {
@@ -710,8 +706,7 @@ export class HostelDropEngine {
         (r) =>
           r.is_open &&
           !isRetailerFrozen(r, nowMs) &&
-          (r.closed_until === null || toMs(r.closed_until) <= nowMs) &&
-          nowMs - toMs(r.last_seen) <= RETAILER_HEARTBEAT_TTL_MS
+          (r.closed_until === null || toMs(r.closed_until) <= nowMs)
       );
       const eligibleRooms = retailers.filter((r) =>
         this.isRetailerBaseAvailable(r, nowMs, {
@@ -1073,6 +1068,9 @@ export class HostelDropEngine {
         'consumer_room is required when delivery_type is delivery.'
       );
     }
+    const normalizedConsumerPhone = normalizeConsumerOrderPhone(
+      input.consumer_phone ?? ''
+    );
 
     const excludedSet = new Set(
       (input.excluded_rooms ?? []).map((r) => r.trim()).filter(Boolean)
@@ -1147,6 +1145,7 @@ export class HostelDropEngine {
       delivery_type: input.delivery_type,
       delivery_fee_inr: deliveryFeeInr,
       consumer_room: normalizedConsumerRoom,
+      consumer_phone: normalizedConsumerPhone,
       subtotal_inr: subtotalInr,
       total_payable_inr: totalPayableInr,
       commission_inr: commissionInr,
@@ -1382,45 +1381,12 @@ export class HostelDropEngine {
     orderId: string,
     deviceId: string
   ): Promise<{ order: Order; consumer: ConsumerDevice }> {
-    const nowMs = this.nowMs();
-    return this.repository.runInTransaction(async (store) => {
-      await this.expireStaleOrdersInternal(store, nowMs);
-
-      const order = await store.getOrderById(orderId);
-      if (!order) {
-        throw new EngineError('ORDER_NOT_FOUND', 'Order not found.');
-      }
-      if (order.device_id !== deviceId) {
-        throw new EngineError(
-          'FORBIDDEN',
-          'Order does not belong to this device.'
-        );
-      }
-      if (order.status === 'expired') {
-        throw new EngineError('ORDER_EXPIRED', 'Order has expired.');
-      }
-      if (order.status !== 'active') {
-        throw new EngineError(
-          'ORDER_NOT_ACTIVE',
-          `Order is not active (status: ${order.status}).`
-        );
-      }
-
-      const refTime = toMs(order.accepted_at ?? order.created_at);
-      const elapsedMs = nowMs - refTime;
-      if (elapsedMs < BUYER_RECEIVED_FALLBACK_MS) {
-        const remainingSec = Math.ceil(
-          (BUYER_RECEIVED_FALLBACK_MS - elapsedMs) / 1000
-        );
-        throw new EngineError(
-          'TOO_EARLY',
-          `"I received it" unlocks after 3 minutes (${remainingSec}s remaining).`,
-          { retryAfterSeconds: remainingSec }
-        );
-      }
-
-      return this.completeOrderInternal(store, order, nowMs);
-    });
+    void orderId;
+    void deviceId;
+    throw new EngineError(
+      'INVALID_INPUT',
+      'Receiver-side confirmation has been removed. Orders complete when the seller verifies the handover code.'
+    );
   }
 
   private async cancelOrderInternal(
@@ -1611,6 +1577,7 @@ export class HostelDropEngine {
           })),
           delivery_type: order.delivery_type,
           consumer_room: order.consumer_room,
+          consumer_phone: order.consumer_phone ?? '',
           excluded_rooms: excludedRooms,
           rerouted_from_order_id: order.id,
         },
@@ -1814,8 +1781,7 @@ export class HostelDropEngine {
         (r) =>
           r.is_open &&
           !isRetailerFrozen(r, nowMs) &&
-          (r.closed_until === null || toMs(r.closed_until) <= nowMs) &&
-          nowMs - toMs(r.last_seen) <= RETAILER_HEARTBEAT_TTL_MS
+          (r.closed_until === null || toMs(r.closed_until) <= nowMs)
       );
 
       if (openEligible.length === 0) {
@@ -2238,14 +2204,18 @@ export class HostelDropEngine {
     roomNumber: string,
     pin: string
   ): Promise<PublicRetailerView> {
+    const cleanInput = roomNumber.trim();
+    if (!cleanInput || !pin) {
+      throw new EngineError(
+        'INVALID_CREDENTIALS',
+        'Invalid room number or PIN.'
+      );
+    }
+    const normalizedRoom = normalizeRoomNumber(cleanInput);
     const nowMs = this.nowMs();
     const nowIso = toIso(nowMs);
     return this.repository.runInTransaction(async (store) => {
-      const trimmed = roomNumber.trim();
-      const upperTrimmed = trimmed.toUpperCase();
-      const retailer =
-        (await store.getRetailerByRoom(upperTrimmed)) ??
-        (upperTrimmed !== trimmed ? await store.getRetailerByRoom(trimmed) : null);
+      const retailer = await store.getRetailerByRoom(normalizedRoom);
       if (!retailer) {
         throw new EngineError(
           'INVALID_CREDENTIALS',
@@ -2345,10 +2315,7 @@ export class HostelDropEngine {
     room_number: string;
     pin_setup_required: boolean;
   }> {
-    const roomNumber = rawRoomNumber.trim().replace(/\s+/g, '').toUpperCase();
-    if (!roomNumber) {
-      throw new EngineError('INVALID_INPUT', 'room_number is required.');
-    }
+    const roomNumber = normalizeRoomNumber(rawRoomNumber);
     return this.repository.runInTransaction(async (store) => {
       const retailer = await store.getRetailerByRoom(roomNumber);
       if (retailer) {
@@ -2485,11 +2452,8 @@ export class HostelDropEngine {
     pin: string;
     upi_id?: string;
   }): Promise<PublicRetailerView> {
-    const roomNumber = input.room_number.trim().replace(/\s+/g, '').toUpperCase();
+    const roomNumber = normalizeRoomNumber(input.room_number);
     const pin = input.pin.trim();
-    if (!roomNumber) {
-      throw new EngineError('INVALID_INPUT', 'room_number is required.');
-    }
     if (!/^\d{4}$/.test(pin)) {
       throw new EngineError('INVALID_INPUT', 'PIN must be exactly 4 digits.');
     }
@@ -2820,8 +2784,11 @@ export class HostelDropEngine {
 
       const hydrateOrder = async (order: Order): Promise<SellerOrderView> => {
         const items = await store.getOrderItems(order.id);
+        const maskedOrder: Order = isPendingOrderStatus(order.status)
+          ? { ...order, consumer_phone: null }
+          : order;
         return {
-          order,
+          order: maskedOrder,
           items,
           keypad_locked:
             order.is_flagged ||

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { EngineError } from '@/lib/engine';
+import { EngineError, normalizeRoomNumber } from '@/lib/engine';
 import { jsonError } from '@/lib/server/api-response';
 import { getEngine } from '@/lib/server/engine-instance';
 import {
@@ -37,14 +37,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const roomNumber = String(body.room_number ?? '').trim();
+    const rawRoom = String(body.room_number ?? '').trim();
     const pin = String(body.pin ?? '').trim();
-    if (!roomNumber || !pin) {
+    if (!rawRoom || !pin) {
       throw new EngineError(
         'INVALID_INPUT',
         'room_number and pin are required.'
       );
     }
+    const roomNumber = normalizeRoomNumber(rawRoom);
 
     const ip = getClientIp(req);
     const rateKeys = buildLoginRateLimitKeys(roomNumber, ip);

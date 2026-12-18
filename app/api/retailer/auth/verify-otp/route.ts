@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { EngineError } from '@/lib/engine';
+import { EngineError, normalizeRoomNumber } from '@/lib/engine';
 import { jsonError } from '@/lib/server/api-response';
 import { getEngine } from '@/lib/server/engine-instance';
 import {
@@ -25,15 +25,16 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const challengeId = String(body.challenge_id ?? '').trim();
     const phoneNumber = String(body.phone_number ?? '').trim();
-    const roomNumber = String(body.room_number ?? '').trim();
+    const rawRoomNumber = String(body.room_number ?? '').trim();
     const otp = String(body.otp ?? '').trim();
 
-    if (!challengeId || !phoneNumber || !roomNumber || !otp) {
+    if (!challengeId || !phoneNumber || !rawRoomNumber || !otp) {
       throw new EngineError(
         'INVALID_INPUT',
         'room_number, phone_number, challenge_id, and 6-digit otp are required.'
       );
     }
+    const roomNumber = normalizeRoomNumber(rawRoomNumber);
 
     const engine = getEngine();
     const verified = await engine.verifyPhoneOtp({

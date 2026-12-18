@@ -119,6 +119,7 @@ export interface Order {
   delivery_type: DeliveryType;
   delivery_fee_inr: DeliveryFeeInr;
   consumer_room: string | null;
+  consumer_phone?: string | null;
   subtotal_inr: number;
   total_payable_inr: number;
   commission_inr: number;
@@ -180,6 +181,7 @@ export interface PlaceOrderInput {
   items: BagLineInput[];
   delivery_type: DeliveryType;
   consumer_room?: string | null;
+  consumer_phone: string;
   excluded_rooms?: string[];
   rerouted_from_order_id?: string | null;
   target_retailer_room?: string | null;

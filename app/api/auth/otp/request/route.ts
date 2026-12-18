@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { normalizeRoomNumber } from '@/lib/engine';
 import { getEngine } from '@/lib/server/engine-instance';
 import { jsonError } from '@/lib/server/api-response';
 import { dispatchOtpSms } from '@/lib/server/sms-provider';
@@ -21,7 +22,9 @@ export async function POST(req: NextRequest) {
 
     const phone = String(body.phone_number ?? '').trim();
     const roomNumber =
-      typeof body.room_number === 'string' ? body.room_number.trim() : undefined;
+      typeof body.room_number === 'string' && body.room_number.trim()
+        ? normalizeRoomNumber(body.room_number)
+        : undefined;
     const mode = body.mode === 'register' ? 'register' : 'signin';
 
     const result = await getEngine().requestPhoneOtp(role, phone, {

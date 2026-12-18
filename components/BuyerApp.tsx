@@ -18,13 +18,15 @@ import {
 } from '@/lib/engine/types';
 import {
   BUYER_NOT_RESPONDING_FALLBACK_MS,
-  BUYER_RECEIVED_FALLBACK_MS,
+  CONSUMER_PHONE_FORMAT_HINT,
   DEFAULT_SPIN_REWARD_DESCRIPTION,
   DEFAULT_SPIN_REWARD_TITLE,
   RETAILER_ROOM_FORMAT_HINT,
   RETAILER_ROOM_REGEX,
   STREAK_REWARD_THRESHOLD,
   STRIKE_WINDOW_MS,
+  extractIndian10DigitMobile,
+  isValidConsumerPhone,
 } from '@/lib/engine/constants';
 import { formatCountdown, formatISTDateTime } from '@/lib/format';
 import { Masthead } from './Masthead';
@@ -34,6 +36,7 @@ import { WhatsAppHandoffModal } from './WhatsAppHandoffModal';
 
 const DEVICE_STORAGE_KEY = 'hosteldrop_device_id';
 const ROOM_STORAGE_KEY = 'hosteldrop_saved_room';
+const PHONE_STORAGE_KEY = 'hosteldrop_buyer_phone';
 
 const CATEGORIES: Array<{ id: 'all' | ProductCategory; label: string }> = [
   { id: 'all', label: 'All' },
@@ -56,6 +59,8 @@ function getOrCreateLocalDeviceId(): string {
 export function BuyerApp() {
   const [deviceId, setDeviceId] = useState<string>('');
   const [savedRoom, setSavedRoom] = useState<string>('');
+  const [buyerPhone, setBuyerPhone] = useState<string>('');
+  const [phoneTouched, setPhoneTouched] = useState(false);
   const [roomPromptOpen, setRoomPromptOpen] = useState(false);
   const [products, setProducts] = useState<BlindStorefrontProduct[]>([]);
   const [onlineSellersCount, setOnlineSellersCount] = useState<number | null>(
@@ -104,6 +109,8 @@ export function BuyerApp() {
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
 
   const roomInputRef = useRef<HTMLInputElement | null>(null);
+  const phoneInputRef = useRef<HTMLInputElement | null>(null);
+  const phoneDirtyRef = useRef(false);
   const candidateTokenRef = useRef<string | null>(null);
   const bundleReqSeqRef = useRef(0);
   const autoOpenedWhatsAppIdsRef = useRef<Set<string>>(new Set());
@@ -176,6 +183,17 @@ export function BuyerApp() {
         );
         setSavedRoom((prev) => prev || buyerJson.consumer.room_number);
       }
+      if (buyerJson.consumer?.phone_number) {
+        const savedMobile = extractIndian10DigitMobile(
+          String(buyerJson.consumer.phone_number)
+        ).slice(0, 10);
+        if (savedMobile) {
+          window.localStorage.setItem(PHONE_STORAGE_KEY, savedMobile);
+          if (!phoneDirtyRef.current) {
+            setBuyerPhone((prev) => prev || savedMobile);
+          }
+        }
+      }
       const nextActiveOrder: BuyerOrderView | null =
         buyerJson.active_order ?? null;
       setConsumer(buyerJson.consumer ?? null);
@@ -203,8 +221,12 @@ export function BuyerApp() {
     const timer = setTimeout(() => {
       const id = getOrCreateLocalDeviceId();
       const room = window.localStorage.getItem(ROOM_STORAGE_KEY) ?? '';
+      const storedPhone = extractIndian10DigitMobile(
+        window.localStorage.getItem(PHONE_STORAGE_KEY) ?? ''
+      ).slice(0, 10);
       setDeviceId(id);
       setSavedRoom(room);
+      setBuyerPhone(storedPhone);
       void refreshData(id);
     }, 0);
     return () => clearTimeout(timer);
@@ -297,6 +319,17 @@ export function BuyerApp() {
     const normalized = value.replace(/\s+/g, '').toUpperCase().slice(0, 4);
     setSavedRoom(normalized);
     window.localStorage.setItem(ROOM_STORAGE_KEY, normalized);
+  };
+
+  const handlePhoneChange = (value: string) => {
+    phoneDirtyRef.current = true;
+    const normalized = extractIndian10DigitMobile(value).slice(0, 10);
+    setBuyerPhone(normalized);
+    if (normalized) {
+      window.localStorage.setItem(PHONE_STORAGE_KEY, normalized);
+    } else {
+      window.localStorage.removeItem(PHONE_STORAGE_KEY);
+    }
   };
 
   const selectFulfillment = (next: DeliveryType) => {
@@ -455,6 +488,17 @@ export function BuyerApp() {
       return;
     }
 
+    const cleanPhone = extractIndian10DigitMobile(buyerPhone);
+    if (!isValidConsumerPhone(cleanPhone)) {
+      setPhoneTouched(true);
+      setBanner({
+        type: 'error',
+        text: CONSUMER_PHONE_FORMAT_HINT,
+      });
+      setTimeout(() => phoneInputRef.current?.focus(), 60);
+      return;
+    }
+
     setBusy(true);
     setBanner(null);
     try {
@@ -468,6 +512,7 @@ export function BuyerApp() {
             deliveryType === 'delivery'
               ? effectiveDeliveryRoom
               : savedRoom.trim() || null,
+          consumer_phone: cleanPhone,
           candidate_token: candidateToken,
           items: bagItems.map((b) => ({
             product_id: b.product.id,
@@ -506,7 +551,7 @@ export function BuyerApp() {
   };
 
   const handleOrderAction = async (
-    action: 'received' | 'not-responding' | 'cancel'
+    action: 'not-responding' | 'cancel'
   ) => {
     if (!activeOrder || !deviceId) return;
     setBusy(true);
@@ -523,12 +568,7 @@ export function BuyerApp() {
         return;
       }
 
-      if (action === 'received') {
-        setBanner({
-          type: 'success',
-          text: 'Order marked completed. Streak +1!',
-        });
-      } else if (action === 'cancel') {
+      if (action === 'cancel') {
         const wasPending = isPendingOrderStatus(activeOrder.order.status);
         setActiveOrder(null);
         setBanner({
@@ -626,8 +666,6 @@ export function BuyerApp() {
     activeOrder && effectiveNowMs > 0
       ? Math.max(0, (activeExpiresMs - effectiveNowMs) / 1000)
       : 0;
-  const canMarkReceived =
-    isOrderActiveConfirmed && elapsedMs >= BUYER_RECEIVED_FALLBACK_MS;
   const canReportNotResponding =
     isOrderActiveConfirmed && elapsedMs >= BUYER_NOT_RESPONDING_FALLBACK_MS;
 
@@ -925,7 +963,7 @@ export function BuyerApp() {
                 type="text"
                 inputMode="text"
                 maxLength={4}
-                placeholder="e.g. 101A"
+                placeholder="e.g. 714D"
                 value={retailerSessionRoom ?? savedRoom}
                 readOnly={Boolean(retailerSessionRoom)}
                 onChange={(e) => handleRoomChange(e.target.value)}
@@ -967,7 +1005,7 @@ export function BuyerApp() {
                   type="text"
                   inputMode="text"
                   maxLength={4}
-                  placeholder="e.g. 101A"
+                  placeholder="e.g. 714D"
                   value={savedRoom}
                   onChange={(e) => handleRoomChange(e.target.value)}
                   aria-invalid={
@@ -1456,6 +1494,50 @@ export function BuyerApp() {
         !isConsumerBlocked && (
           <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--hd-border)] bg-[var(--hd-surface)]/95 px-3.5 py-3 backdrop-blur-md">
             <div className="mx-auto max-w-2xl">
+              <div className="mb-2.5">
+                <label
+                  htmlFor="buyer-phone-input"
+                  className="block text-[11px] font-bold text-[var(--hd-text)]"
+                >
+                  Mobile Number <span className="text-red-500">*</span>
+                  <span className="ml-1 font-normal text-[var(--hd-text-secondary)]">
+                    (Shared with matched seller only after order acceptance)
+                  </span>
+                </label>
+                <div className="mt-1 flex items-center gap-2">
+                  <input
+                    ref={phoneInputRef}
+                    id="buyer-phone-input"
+                    type="tel"
+                    inputMode="numeric"
+                    autoComplete="tel"
+                    required
+                    placeholder="10-digit mobile (e.g. 9876543210)"
+                    value={buyerPhone}
+                    onChange={(e) => handlePhoneChange(e.target.value)}
+                    onBlur={() => setPhoneTouched(true)}
+                    aria-invalid={
+                      (phoneTouched || buyerPhone.length > 0) &&
+                      !isValidConsumerPhone(buyerPhone)
+                    }
+                    className={`w-full rounded-xl border bg-[var(--hd-surface)] px-3 py-2 text-sm font-bold text-[var(--hd-text)] outline-none ${
+                      (phoneTouched || buyerPhone.length > 0) &&
+                      !isValidConsumerPhone(buyerPhone)
+                        ? 'border-red-500 focus:border-red-500'
+                        : 'border-[var(--hd-border)] focus:border-[#0C831F] dark:focus:border-[#06B6D4]'
+                    }`}
+                  />
+                </div>
+                {(phoneTouched || buyerPhone.length > 0) &&
+                  !isValidConsumerPhone(buyerPhone) && (
+                    <p
+                      role="alert"
+                      className="mt-1 text-[11px] font-semibold text-red-600 dark:text-red-400"
+                    >
+                      {CONSUMER_PHONE_FORMAT_HINT}
+                    </p>
+                  )}
+              </div>
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <p className="text-xs font-semibold text-[var(--hd-text-secondary)]">
@@ -1653,17 +1735,6 @@ export function BuyerApp() {
 
                 {/* Actions */}
                 <div className="flex flex-wrap gap-2">
-                  {canMarkReceived && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleOrderAction('received')}
-                      className="flex-1 rounded-xl bg-[#0C831F] px-3 py-2 text-xs font-extrabold text-white transition active:scale-95 disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
-                    >
-                      I received it
-                    </button>
-                  )}
-
                   {canReportNotResponding && (
                     <button
                       type="button"
@@ -1685,21 +1756,14 @@ export function BuyerApp() {
                   </button>
                 </div>
 
-                {isOrderActiveConfirmed &&
-                  (!canMarkReceived || !canReportNotResponding) && (
-                    <p className="text-[11px] text-[var(--hd-text-secondary)]">
-                      {!canMarkReceived
-                        ? `"I received it" appears in ${formatCountdown(
-                            (BUYER_RECEIVED_FALLBACK_MS - elapsedMs) / 1000
-                          )} • `
-                        : ''}
-                      {!canReportNotResponding
-                        ? `"Seller not responding" appears in ${formatCountdown(
-                            (BUYER_NOT_RESPONDING_FALLBACK_MS - elapsedMs) / 1000
-                          )}`
-                        : ''}
-                    </p>
-                  )}
+                {isOrderActiveConfirmed && !canReportNotResponding && (
+                  <p className="text-[11px] text-[var(--hd-text-secondary)]">
+                    &quot;Seller not responding&quot; appears in{' '}
+                    {formatCountdown(
+                      (BUYER_NOT_RESPONDING_FALLBACK_MS - elapsedMs) / 1000
+                    )}
+                  </p>
+                )}
               </div>
             )}
           </div>

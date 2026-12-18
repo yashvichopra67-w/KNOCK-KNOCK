@@ -53,3 +53,18 @@ export function buildRoomDeliveryWhatsAppUrl(
   const message = buildRoomDeliveryWhatsAppMessage(orderView);
   return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
 }
+
+export function buildCustomerWhatsAppUrl(params: {
+  consumerPhone: string | null | undefined;
+  orderId: string;
+  consumerRoom?: string | null;
+  totalPayableInr: number;
+}): string | null {
+  const digits = normalizeWhatsAppPhoneDigits(params.consumerPhone);
+  if (!digits) return null;
+  const locationText = params.consumerRoom?.trim()
+    ? `Room ${params.consumerRoom.trim()}`
+    : 'Self-Pickup';
+  const msg = `Hi! Your Knock Knock order #${params.orderId.slice(-6)} (${locationText}, ₹${params.totalPayableInr}) has been accepted.`;
+  return `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`;
+}

@@ -8,9 +8,11 @@ import {
 } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import {
-  RETAILER_ROOM_FORMAT_HINT,
-  RETAILER_ROOM_REGEX,
+  CONSUMER_PHONE_FORMAT_HINT,
+  CONSUMER_PHONE_REGEX,
+  ROOM_NUMBER_FORMAT_HINT,
   SECRET_LETTERS,
+  extractIndian10DigitMobile,
 } from './constants';
 import { EngineError } from './errors';
 import type { SecretLetter } from './types';
@@ -34,20 +36,36 @@ export function generateOtpCode(): string {
   return String(randomInt(100000, 1000000));
 }
 
+export function isValidRoomNumber(raw: string): boolean {
+  const normalized = raw.trim().toUpperCase();
+  if (!/^[1-9]\d{2}[ABCD]$/.test(normalized)) {
+    return false;
+  }
+  const num = parseInt(normalized.slice(0, 3), 10);
+  return num >= 101 && num <= 930;
+}
+
 export function normalizeRoomNumber(raw: string): string {
-  const normalized = raw.trim().replace(/\s+/g, ' ').toUpperCase();
+  const normalized = raw.trim().toUpperCase();
   if (!normalized) {
     throw new EngineError('INVALID_INPUT', 'Room number is required.');
+  }
+  if (!isValidRoomNumber(normalized)) {
+    throw new EngineError('INVALID_INPUT', ROOM_NUMBER_FORMAT_HINT);
   }
   return normalized;
 }
 
 export function normalizeRetailerApplicationRoom(raw: string): string {
-  const normalized = raw.trim().replace(/\s+/g, '').toUpperCase();
-  if (!RETAILER_ROOM_REGEX.test(normalized)) {
-    throw new EngineError('INVALID_INPUT', RETAILER_ROOM_FORMAT_HINT);
+  return normalizeRoomNumber(raw);
+}
+
+export function normalizeConsumerOrderPhone(raw: string): string {
+  const tenDigits = extractIndian10DigitMobile(raw);
+  if (!CONSUMER_PHONE_REGEX.test(tenDigits)) {
+    throw new EngineError('INVALID_INPUT', CONSUMER_PHONE_FORMAT_HINT);
   }
-  return normalized;
+  return tenDigits;
 }
 
 export function normalizePhoneNumber(raw: string): string {

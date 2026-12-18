@@ -27,7 +27,7 @@ export interface DemoRetailerSeedSpec {
 
 export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
   {
-    room_number: '101',
+    room_number: '101A',
     seller_name: 'Aarav',
     upi_id: 'aarav101@upi',
     phone_number: '+919800000101',
@@ -51,7 +51,7 @@ export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
     },
   },
   {
-    room_number: '204',
+    room_number: '204B',
     seller_name: 'Kabir',
     upi_id: 'kabir204@upi',
     phone_number: '+919800000204',
@@ -71,7 +71,7 @@ export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
     },
   },
   {
-    room_number: '308',
+    room_number: '308C',
     seller_name: 'Meera',
     upi_id: 'meera308@upi',
     phone_number: '+919800000308',
@@ -94,7 +94,7 @@ export const DEMO_RETAILER_SPECS: readonly DemoRetailerSeedSpec[] = [
     },
   },
   {
-    room_number: '412',
+    room_number: '412D',
     seller_name: 'Rohan',
     upi_id: 'rohan412@upi',
     phone_number: '+919800000412',

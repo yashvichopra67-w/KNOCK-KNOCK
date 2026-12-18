@@ -68,8 +68,8 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
 
     expect(data1.matched).toBe(true);
     expect(typeof data1.candidate_token).toBe('string');
-    expect(data1.candidate_token).not.toContain('101');
-    expect(decryptCandidateRoom(data1.candidate_token)).toBe('101');
+    expect(data1.candidate_token).not.toContain('101A');
+    expect(decryptCandidateRoom(data1.candidate_token)).toBe('101A');
 
     // Zero seller identifiers in payload
     const serialized = JSON.stringify(data1);
@@ -78,7 +78,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     expect(serialized).not.toContain('seller_name');
     expect(serialized).not.toContain('upi_id');
 
-    // Same-seller shelf includes Lotte Chocopie & Amul Kool (held by 101), not Red Bull (only 204/308)
+    // Same-seller shelf includes Lotte Chocopie & Amul Kool (held by 101A), not Red Bull (only 204B/308C)
     const sameIds = data1.same_seller_items.map(
       (i: { product_id: string }) => i.product_id
     );
@@ -98,7 +98,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     const res2 = await sameSellerPost(req2);
     const data2 = await res2.json();
     expect(data2.matched).toBe(true);
-    expect(decryptCandidateRoom(data2.candidate_token)).toBe('101');
+    expect(decryptCandidateRoom(data2.candidate_token)).toBe('101A');
 
     // Emptying the cart releases the match
     const emptyReq = makeJsonRequest(
@@ -125,6 +125,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
       makeJsonRequest('http://localhost:3000/api/orders', {
         device_id: 'dev-blind-reveal',
         delivery_type: 'pickup',
+        consumer_phone: '9876543210',
         candidate_token: bundle.candidate_token,
         items: [
           { product_id: 'maggi-2-min-masala', quantity: 1 },
@@ -157,14 +158,14 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
 
     // Seller accepts -> order becomes active -> full pickup details & code revealed (room shown for Self-Pickup)
     const engine = globalThis.__hosteldropEngine!;
-    await engine.acceptOrderBySeller(orderId, '101');
+    await engine.acceptOrderBySeller(orderId, '101A');
 
     const buyerActiveRes = await buyerGet(
       new NextRequest('http://localhost:3000/api/buyer?device_id=dev-blind-reveal')
     );
     const buyerActive = await buyerActiveRes.json();
     expect(buyerActive.active_order.order.status).toBe('active');
-    expect(buyerActive.active_order.order.retailer_room).toBe('101');
+    expect(buyerActive.active_order.order.retailer_room).toBe('101A');
     expect(buyerActive.active_order.retailer_phone).toBeNull();
     expect(buyerActive.active_order.retailer_name).toBe('Aarav');
     expect(buyerActive.active_order.retailer_upi_id).toBe('aarav101@upi');
@@ -175,16 +176,16 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     const engine = globalThis.__hosteldropEngine!;
     const consumer = await engine.registerBuyerWithPhone({
       phone_number: '9111222444',
-      room_number: '615',
+      room_number: '615A',
     });
     const buyerToken = await signBuyerToken(
       consumer.device_id,
       '+919111222444',
       undefined,
-      '615'
+      '615A'
     );
 
-    // Place a Room-to-Room delivery order matching Room 101 (offers_delivery: true, phone +919800000101)
+    // Place a Room-to-Room delivery order matching Room 101A (offers_delivery: true, phone +919800000101)
     const placeRes = await placeOrderPost(
       new NextRequest('http://localhost:3000/api/orders', {
         method: 'POST',
@@ -194,7 +195,8 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
         },
         body: JSON.stringify({
           delivery_type: 'delivery',
-          consumer_room: '615',
+          consumer_room: '615A',
+          consumer_phone: '9111222444',
           items: [
             { product_id: 'maggi-2-min-masala', quantity: 1 },
             { product_id: 'lotte-chocopie', quantity: 2 },
@@ -212,7 +214,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     expect(placedJson.order_view.retailer_name).toBe('');
 
     // Accept order -> Room-to-Room reveals retailer_phone instead of retailer_room
-    await engine.acceptOrderBySeller(orderId, '101');
+    await engine.acceptOrderBySeller(orderId, '101A');
     const activeRes = await buyerGet(
       new NextRequest('http://localhost:3000/api/buyer', {
         headers: { cookie: `${BUYER_COOKIE_NAME}=${buyerToken}` },
@@ -238,7 +240,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     expect(message).toContain(orderId);
     expect(message).toContain('Maggi 2-Min Masala x 1');
     expect(message).toContain('Lotte Chocopie x 2');
-    expect(message).toContain('Room 615');
+    expect(message).toContain('Room 615A');
     expect(message).toContain(`₹${activeView.order.total_payable_inr}`);
 
     const waUrl = buildRoomDeliveryWhatsAppUrl(activeView);
@@ -260,11 +262,11 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
 
   it('allows two distinct consumers to place concurrent POST /api/orders requests with the same single online retailer while reserving per-item stock', async () => {
     const engine = globalThis.__hosteldropEngine!;
-    await engine.updateRetailerSettings('204', { is_open: false });
-    await engine.updateRetailerStock('101', 'amul-kool-milk', 1);
-    await engine.updateRetailerStock('101', 'maggi-2-min-masala', 3);
+    await engine.updateRetailerSettings('204B', { is_open: false });
+    await engine.updateRetailerStock('101A', 'amul-kool-milk', 1);
+    await engine.updateRetailerStock('101A', 'maggi-2-min-masala', 3);
 
-    // Both consumers inspect same-seller bundle pointing to Room 101
+    // Both consumers inspect same-seller bundle pointing to Room 101A
     const bundleResA = await sameSellerPost(
       makeJsonRequest('http://localhost:3000/api/catalog/same-seller', {
         items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
@@ -290,6 +292,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
       makeJsonRequest('http://localhost:3000/api/orders', {
         device_id: 'dev-api-consumer-a',
         delivery_type: 'pickup',
+        consumer_phone: '9876500001',
         candidate_token: bundleA.candidate_token,
         items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
       })
@@ -302,6 +305,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
       makeJsonRequest('http://localhost:3000/api/orders', {
         device_id: 'dev-api-consumer-b',
         delivery_type: 'pickup',
+        consumer_phone: '9876500002',
         candidate_token: bundleB.candidate_token,
         items: [{ product_id: 'maggi-2-min-masala', quantity: 2 }],
       })
@@ -314,6 +318,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
       makeJsonRequest('http://localhost:3000/api/orders', {
         device_id: 'dev-api-consumer-c',
         delivery_type: 'pickup',
+        consumer_phone: '9876500003',
         items: [{ product_id: 'amul-kool-milk', quantity: 1 }],
       })
     );
@@ -323,10 +328,66 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     expect(orderJsonC.error).toContain('Out of stock / reserved by another order');
 
     // Retailer dashboard simultaneously lists both pending orders
-    const sellerDash = await engine.getSellerDashboardData('101');
+    const sellerDash = await engine.getSellerDashboardData('101A');
     expect(sellerDash.active_orders).toHaveLength(2);
     expect(sellerDash.active_orders.map((o) => o.order.id).sort()).toEqual(
       [orderJsonA.order_view.order.id, orderJsonB.order_view.order.id].sort()
     );
+  });
+
+  it('requires valid 10-digit consumer_phone at order placement, masks it before acceptance, and reveals it to retailer only after acceptance', async () => {
+    const engine = globalThis.__hosteldropEngine!;
+    await engine.updateRetailerSettings('204B', { is_open: false });
+
+    const missingPhoneRes = await placeOrderPost(
+      makeJsonRequest('http://localhost:3000/api/orders', {
+        device_id: 'dev-phone-missing',
+        delivery_type: 'pickup',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+    expect(missingPhoneRes.status).toBe(400);
+    const missingJson = await missingPhoneRes.json();
+    expect(missingJson.code).toBe('INVALID_INPUT');
+    expect(missingJson.error).toContain('Enter a valid 10-digit mobile number');
+
+    const invalidPhoneRes = await placeOrderPost(
+      makeJsonRequest('http://localhost:3000/api/orders', {
+        device_id: 'dev-phone-invalid',
+        delivery_type: 'pickup',
+        consumer_phone: '12345',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+    expect(invalidPhoneRes.status).toBe(400);
+    const invalidJson = await invalidPhoneRes.json();
+    expect(invalidJson.code).toBe('INVALID_INPUT');
+
+    const okRes = await placeOrderPost(
+      makeJsonRequest('http://localhost:3000/api/orders', {
+        device_id: 'dev-phone-valid',
+        delivery_type: 'pickup',
+        consumer_phone: '+91 98765-43210',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+    expect(okRes.status).toBe(201);
+    const okJson = await okRes.json();
+    const orderId = okJson.order_view.order.id as string;
+
+    // Masked on pending seller dashboard
+    const pendingDash = await engine.getSellerDashboardData('101A');
+    const pendingOrder = pendingDash.active_orders.find(
+      (o) => o.order.id === orderId
+    );
+    expect(pendingOrder?.order.consumer_phone).toBeNull();
+
+    // Revealed to matched retailer once accepted
+    await engine.acceptOrderBySeller(orderId, '101A');
+    const activeDash = await engine.getSellerDashboardData('101A');
+    const activeOrder = activeDash.active_orders.find(
+      (o) => o.order.id === orderId
+    );
+    expect(activeOrder?.order.consumer_phone).toBe('9876543210');
   });
 });

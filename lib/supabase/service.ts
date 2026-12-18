@@ -12,7 +12,6 @@ import {
   OTP_RESEND_COOLDOWN_MS,
   PENDING_REQUEST_EXPIRY_MS,
   PICKUP_FEE_INR,
-  RETAILER_HEARTBEAT_TTL_MS,
   ROOM_ID_ALREADY_EXISTS_MESSAGE,
   ROOM_NOT_AVAILABLE_MESSAGE,
   SECRET_LETTERS,
@@ -27,6 +26,7 @@ import {
   generateId,
   generateOtpCode,
   hashPin,
+  normalizeConsumerOrderPhone,
   normalizePhoneNumber,
   normalizeRetailerApplicationRoom,
   normalizeRoomNumber,
@@ -44,6 +44,7 @@ import {
   type SellerProductView,
   type VerifyHandoverResult,
 } from '@/lib/engine/engine';
+import { isPendingOrderStatus } from '@/lib/engine/types';
 import type {
   AdminAccountDirectoryEntry,
   AdminReassignRoomInput,
@@ -303,7 +304,6 @@ export class SupabaseHostelDropService {
     if (!r.is_open) return false;
     if (isRetailerFrozen(r, nowMs)) return false;
     if (r.closed_until !== null && Date.parse(r.closed_until) > nowMs) return false;
-    if (nowMs - Date.parse(r.last_seen) > RETAILER_HEARTBEAT_TTL_MS) return false;
     if (options?.excludedRooms?.has(r.room_number)) return false;
     if (
       options?.targetRetailerRoom &&
@@ -1197,6 +1197,9 @@ export class SupabaseHostelDropService {
         'consumer_room is required when delivery_type is delivery.'
       );
     }
+    const normalizedConsumerPhone = normalizeConsumerOrderPhone(
+      input.consumer_phone ?? ''
+    );
 
     if (!Array.isArray(input.items) || input.items.length === 0) {
       throw new EngineError('INVALID_INPUT', 'Bag must contain at least one item.');
@@ -1489,29 +1492,37 @@ export class SupabaseHostelDropService {
       const secretLetter =
         SECRET_LETTERS[randomInt(0, SECRET_LETTERS.length)] ?? 'A';
 
-      const { data: insertedOrder, error: ordErr } = await supabase
+      const baseInsert = {
+        id: orderId,
+        device_id: consumer.device_id,
+        retailer_room: chosen.room_number,
+        delivery_type: input.delivery_type,
+        delivery_fee_inr: deliveryFeeInr,
+        consumer_room: normConsumerRoom,
+        subtotal_inr: subtotalInr,
+        total_payable_inr: totalPayableInr,
+        commission_inr: totalUnits * COMMISSION_PER_UNIT_INR,
+        status: 'pending_acceptance',
+        rerouted_from_order_id: input.rerouted_from_order_id ?? null,
+        wrong_attempts: 0,
+        is_flagged: false,
+        created_at: nowIso,
+        expires_at: expiresIso,
+        accepted_at: null,
+        completed_at: null,
+      };
+      let { data: insertedOrder, error: ordErr } = await supabase
         .from('orders')
-        .insert({
-          id: orderId,
-          device_id: consumer.device_id,
-          retailer_room: chosen.room_number,
-          delivery_type: input.delivery_type,
-          delivery_fee_inr: deliveryFeeInr,
-          consumer_room: normConsumerRoom,
-          subtotal_inr: subtotalInr,
-          total_payable_inr: totalPayableInr,
-          commission_inr: totalUnits * COMMISSION_PER_UNIT_INR,
-          status: 'pending_acceptance',
-          rerouted_from_order_id: input.rerouted_from_order_id ?? null,
-          wrong_attempts: 0,
-          is_flagged: false,
-          created_at: nowIso,
-          expires_at: expiresIso,
-          accepted_at: null,
-          completed_at: null,
-        })
+        .insert({ ...baseInsert, consumer_phone: normalizedConsumerPhone })
         .select('*')
         .single();
+      if (ordErr && isMissingColumnError(ordErr, 'consumer_phone')) {
+        ({ data: insertedOrder, error: ordErr } = await supabase
+          .from('orders')
+          .insert(baseInsert)
+          .select('*')
+          .single());
+      }
 
       if (ordErr) {
         await restoreAll();
@@ -1570,16 +1581,39 @@ export class SupabaseHostelDropService {
   }
 
   async placeOrder(input: PlaceOrderInput): Promise<BuyerOrderView> {
+    const normalizedPhone = normalizeConsumerOrderPhone(
+      input.consumer_phone ?? ''
+    );
+    const sanitizedInput: PlaceOrderInput = {
+      ...input,
+      consumer_phone: normalizedPhone,
+    };
     const supabase = getSupabaseAdminClient();
-    const { data, error } = await supabase.rpc('place_order', {
-      p_device_id: input.device_id,
-      p_items: input.items,
-      p_delivery_type: input.delivery_type,
-      p_consumer_room: input.consumer_room ?? null,
-      p_excluded_rooms: input.excluded_rooms ?? [],
-      p_rerouted_from_order_id: input.rerouted_from_order_id ?? null,
-      p_target_retailer_room: input.target_retailer_room ?? null,
+    let { data, error } = await supabase.rpc('place_order', {
+      p_device_id: sanitizedInput.device_id,
+      p_items: sanitizedInput.items,
+      p_delivery_type: sanitizedInput.delivery_type,
+      p_consumer_room: sanitizedInput.consumer_room ?? null,
+      p_excluded_rooms: sanitizedInput.excluded_rooms ?? [],
+      p_rerouted_from_order_id: sanitizedInput.rerouted_from_order_id ?? null,
+      p_target_retailer_room: sanitizedInput.target_retailer_room ?? null,
+      p_consumer_phone: normalizedPhone,
     });
+    if (
+      error &&
+      (error.code === 'PGRST202' ||
+        (error.message ?? '').includes('Could not find the function'))
+    ) {
+      ({ data, error } = await supabase.rpc('place_order', {
+        p_device_id: sanitizedInput.device_id,
+        p_items: sanitizedInput.items,
+        p_delivery_type: sanitizedInput.delivery_type,
+        p_consumer_room: sanitizedInput.consumer_room ?? null,
+        p_excluded_rooms: sanitizedInput.excluded_rooms ?? [],
+        p_rerouted_from_order_id: sanitizedInput.rerouted_from_order_id ?? null,
+        p_target_retailer_room: sanitizedInput.target_retailer_room ?? null,
+      }));
+    }
     if (error) {
       const msg = error.message ?? '';
       const isNoEligibleOrMissing =
@@ -1589,13 +1623,26 @@ export class SupabaseHostelDropService {
       if (isNoEligibleOrMissing) {
         // Fallback handles legacy Supabase RPCs that still exclude busy retailers
         // and emits accurate item-level stock diagnostics.
-        const directView = await this.placeOrderDirect(input);
+        const directView = await this.placeOrderDirect(sanitizedInput);
         this.notifyRetailerRoom(directView.order.retailer_room, 'new_order');
         return directView;
       }
       mapRpcError(error);
     }
     const view = data as BuyerOrderView;
+    if (view?.order?.id && !view.order.consumer_phone) {
+      const { error: phoneUpdErr } = await supabase
+        .from('orders')
+        .update({ consumer_phone: normalizedPhone })
+        .eq('id', view.order.id);
+      if (phoneUpdErr) {
+        if (!isMissingColumnError(phoneUpdErr, 'consumer_phone')) {
+          mapRpcError(phoneUpdErr);
+        }
+      } else {
+        view.order.consumer_phone = normalizedPhone;
+      }
+    }
     this.notifyRetailerRoom(view.order.retailer_room, 'new_order');
     return view;
   }
@@ -1689,15 +1736,12 @@ export class SupabaseHostelDropService {
     orderId: string,
     deviceId: string
   ): Promise<{ order: Order; consumer: ConsumerDevice }> {
-    const supabase = getSupabaseAdminClient();
-    const { data, error } = await supabase.rpc('complete_order_buyer', {
-      p_order_id: orderId,
-      p_device_id: deviceId,
-    });
-    if (error) mapRpcError(error);
-    const res = data as { order: Order; consumer: ConsumerDevice };
-    this.notifyRetailerRoom(res.order.retailer_room, 'order_updated');
-    return res;
+    void orderId;
+    void deviceId;
+    throw new EngineError(
+      'INVALID_INPUT',
+      'Receiver-side confirmation has been removed. Orders complete when the seller verifies the handover code.'
+    );
   }
 
   async cancelOrderByBuyer(
@@ -1986,13 +2030,14 @@ export class SupabaseHostelDropService {
     roomNumber: string,
     pin: string
   ): Promise<PublicRetailerView> {
-    const cleanInput = roomNumber.trim().toUpperCase();
-    if (!cleanInput || !pin) {
+    const rawTrimmed = roomNumber.trim();
+    if (!rawTrimmed || !pin) {
       throw new EngineError(
         'INVALID_CREDENTIALS',
         'Invalid room number or PIN.'
       );
     }
+    const cleanInput = normalizeRoomNumber(rawTrimmed);
 
     const supabase = getSupabaseAdminClient();
     const { data: directRetailer, error: retErr } = await supabase
@@ -2158,10 +2203,7 @@ export class SupabaseHostelDropService {
     room_number: string;
     pin_setup_required: boolean;
   }> {
-    const roomNumber = rawRoomNumber.trim().replace(/\s+/g, '').toUpperCase();
-    if (!roomNumber) {
-      throw new EngineError('INVALID_INPUT', 'room_number is required.');
-    }
+    const roomNumber = normalizeRoomNumber(rawRoomNumber);
     const supabase = getSupabaseAdminClient();
     const { data: rpcData, error: rpcError } = await supabase.rpc(
       'get_retailer_verification_request_status',
@@ -2418,11 +2460,8 @@ export class SupabaseHostelDropService {
     pin: string;
     upi_id?: string;
   }): Promise<PublicRetailerView> {
-    const roomNumber = input.room_number.trim().replace(/\s+/g, '').toUpperCase();
+    const roomNumber = normalizeRoomNumber(input.room_number);
     const pin = input.pin.trim();
-    if (!roomNumber) {
-      throw new EngineError('INVALID_INPUT', 'room_number is required.');
-    }
     if (!/^\d{4}$/.test(pin)) {
       throw new EngineError('INVALID_INPUT', 'PIN must be exactly 4 digits.');
     }
@@ -2702,10 +2741,22 @@ export class SupabaseHostelDropService {
       }
     }
 
+    const maskSellerOrderView = (v: SellerOrderView): SellerOrderView => ({
+      ...v,
+      order: isPendingOrderStatus(v.order.status)
+        ? { ...v.order, consumer_phone: null }
+        : v.order,
+    });
+
     return {
       ...dashboard,
-      active_order: activeOrders[0] ?? dashboard.active_order ?? null,
-      active_orders: activeOrders,
+      active_order: activeOrders[0]
+        ? maskSellerOrderView(activeOrders[0])
+        : dashboard.active_order
+          ? maskSellerOrderView(dashboard.active_order)
+          : null,
+      active_orders: activeOrders.map(maskSellerOrderView),
+      recent_orders: (dashboard.recent_orders ?? []).map(maskSellerOrderView),
       products: (dashboard.products ?? []).map((p) => ({
         ...p,
         category: normalizeProductCategory(p.category, p.id || p.name),

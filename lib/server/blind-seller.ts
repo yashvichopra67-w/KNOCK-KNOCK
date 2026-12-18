@@ -256,6 +256,7 @@ export function sanitizeBuyerOrderViewForClient(
       order: {
         ...view.order,
         retailer_room: '',
+        consumer_phone: null,
       },
       secret_letter: null,
       retailer_name: '',

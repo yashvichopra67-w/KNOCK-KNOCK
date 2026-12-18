@@ -75,10 +75,31 @@ export const DEFAULT_ADMIN_SMS_SENDERS: ReadonlyArray<{
 
 export const ROOM_NOT_AVAILABLE_MESSAGE =
   'Room number not available — this room number is already in use. Please coordinate with Admin (customer service).';
-export const RETAILER_ROOM_REGEX = /^[1-9][0-9]{2}[A-D]$/;
-export const RETAILER_ROOM_FORMAT_HINT =
-  'Room number must be a 3-digit number (100–999) followed by A, B, C, or D (e.g., 101A, 204B, 999D).';
+export const ROOM_NUMBER_REGEX =
+  /^(?:10[1-9]|1[1-9][0-9]|[2-8][0-9]{2}|9[0-2][0-9]|930)[A-D]$/;
+export const ROOM_NUMBER_FORMAT_HINT =
+  'Enter a valid 4-character room number: 101–930 followed by A, B, C, or D (e.g., 714D).';
+export const RETAILER_ROOM_REGEX = ROOM_NUMBER_REGEX;
+export const RETAILER_ROOM_FORMAT_HINT = ROOM_NUMBER_FORMAT_HINT;
 export const ROOM_ID_ALREADY_EXISTS_MESSAGE = 'This ID already exists.';
+
+export const CONSUMER_PHONE_REGEX = /^[6-9]\d{9}$/;
+export const CONSUMER_PHONE_FORMAT_HINT = 'Enter a valid 10-digit mobile number';
+
+export function extractIndian10DigitMobile(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return digits.slice(1);
+  }
+  return digits;
+}
+
+export function isValidConsumerPhone(raw: string): boolean {
+  return CONSUMER_PHONE_REGEX.test(extractIndian10DigitMobile(raw));
+}
 
 export const RETAILER_HEARTBEAT_TTL_MS = 3 * 60 * 1000; // 3 minutes
 export const ORDER_EXPIRY_MS = 20 * 60 * 1000; // 20 minutes

@@ -82,6 +82,7 @@ describe('Admin Access, Data Security, Product Upload & Image Generation', () =>
     await globalThis.__hosteldropEngine!.placeOrder({
       device_id: 'dev-admin-sec',
       delivery_type: 'pickup',
+      consumer_phone: '9876543210',
       items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
     });
 

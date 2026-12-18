@@ -29,10 +29,10 @@ ON CONFLICT (id) DO UPDATE SET
 
 INSERT INTO public.retailers (room_number, seller_name, upi_id, phone_number, phone_verified_at, is_open, offers_delivery, unpaid_dues_inr, credit_balance_inr, billing_cycle_started_at, is_blocked, closed_until, last_seen, last_assigned_at, completed_orders_count)
 VALUES
-  ('101', 'Aarav', 'aarav101@upi', '+919800000101', now(), true, true, 0, 0, now(), false, NULL, now(), NULL, 0),
-  ('204', 'Kabir', 'kabir204@upi', '+919800000204', now(), true, false, 5, 0, now(), false, NULL, now(), NULL, 0),
-  ('308', 'Meera', 'meera308@upi', '+919800000308', now(), true, true, 0, 2, now(), false, NULL, now(), NULL, 0),
-  ('412', 'Rohan', 'rohan412@upi', '+919800000412', now(), false, true, 20, 0, now() - interval '8 days', false, NULL, now(), NULL, 0)
+  ('101A', 'Aarav', 'aarav101@upi', '+919800000101', now(), true, true, 0, 0, now(), false, NULL, now(), NULL, 0),
+  ('204B', 'Kabir', 'kabir204@upi', '+919800000204', now(), true, false, 5, 0, now(), false, NULL, now(), NULL, 0),
+  ('308C', 'Meera', 'meera308@upi', '+919800000308', now(), true, true, 0, 2, now(), false, NULL, now(), NULL, 0),
+  ('412D', 'Rohan', 'rohan412@upi', '+919800000412', now(), false, true, 20, 0, now() - interval '8 days', false, NULL, now(), NULL, 0)
 ON CONFLICT (room_number) DO UPDATE SET
   seller_name = EXCLUDED.seller_name,
   upi_id = EXCLUDED.upi_id,
@@ -49,10 +49,10 @@ ON CONFLICT (room_number) DO UPDATE SET
 -- Store bcrypt-hashed PINs in isolated retailer_credentials table
 INSERT INTO public.retailer_credentials (room_number, pin_hash)
 VALUES
-  ('101', extensions.crypt('1111', extensions.gen_salt('bf', 10))),
-  ('204', extensions.crypt('2222', extensions.gen_salt('bf', 10))),
-  ('308', extensions.crypt('3333', extensions.gen_salt('bf', 10))),
-  ('412', extensions.crypt('4444', extensions.gen_salt('bf', 10)))
+  ('101A', extensions.crypt('1111', extensions.gen_salt('bf', 10))),
+  ('204B', extensions.crypt('2222', extensions.gen_salt('bf', 10))),
+  ('308C', extensions.crypt('3333', extensions.gen_salt('bf', 10))),
+  ('412D', extensions.crypt('4444', extensions.gen_salt('bf', 10)))
 ON CONFLICT (room_number) DO UPDATE SET
   pin_hash = EXCLUDED.pin_hash;
 
@@ -66,36 +66,36 @@ ON CONFLICT (retailer_room, product_id) DO NOTHING;
 -- Apply demo stock counts
 INSERT INTO public.retailer_stock (retailer_room, product_id, quantity)
 VALUES
-  ('101', 'maggi-2-min-masala', 8),
-  ('101', 'lays-classic-salted', 6),
-  ('101', 'sting-energy-250ml', 5),
-  ('101', 'coca-cola-250ml', 4),
-  ('101', 'lotte-chocopie', 5),
-  ('101', 'tedhe-medhe', 6),
-  ('101', 'kurkure-masala-munch', 4),
-  ('101', 'cadbury-dairy-milk-10', 5),
-  ('101', 'oreo-biscuit-pack', 5),
-  ('101', 'amul-kool-milk', 3),
-  ('101', 'paper-boat-juice', 4),
-  ('204', 'maggi-2-min-masala', 4),
-  ('204', 'lays-cream-and-onion', 6),
-  ('204', 'coca-cola-250ml', 5),
-  ('204', 'tedhe-medhe', 5),
-  ('204', 'red-bull-250ml', 3),
-  ('204', 'blue-ball-pen', 10),
-  ('204', 'single-line-notebook', 4),
-  ('308', 'lays-classic-salted', 5),
-  ('308', 'lays-cream-and-onion', 5),
-  ('308', 'sting-energy-250ml', 6),
-  ('308', 'lotte-chocopie', 4),
-  ('308', 'kurkure-masala-munch', 5),
-  ('308', 'oreo-biscuit-pack', 4),
-  ('308', 'red-bull-250ml', 2),
-  ('308', 'blue-ball-pen', 8),
-  ('308', 'single-line-notebook', 5),
-  ('308', 'paper-boat-juice', 6),
-  ('412', 'maggi-2-min-masala', 3),
-  ('412', 'cadbury-dairy-milk-10', 6),
-  ('412', 'amul-kool-milk', 4)
+  ('101A', 'maggi-2-min-masala', 8),
+  ('101A', 'lays-classic-salted', 6),
+  ('101A', 'sting-energy-250ml', 5),
+  ('101A', 'coca-cola-250ml', 4),
+  ('101A', 'lotte-chocopie', 5),
+  ('101A', 'tedhe-medhe', 6),
+  ('101A', 'kurkure-masala-munch', 4),
+  ('101A', 'cadbury-dairy-milk-10', 5),
+  ('101A', 'oreo-biscuit-pack', 5),
+  ('101A', 'amul-kool-milk', 3),
+  ('101A', 'paper-boat-juice', 4),
+  ('204B', 'maggi-2-min-masala', 4),
+  ('204B', 'lays-cream-and-onion', 6),
+  ('204B', 'coca-cola-250ml', 5),
+  ('204B', 'tedhe-medhe', 5),
+  ('204B', 'red-bull-250ml', 3),
+  ('204B', 'blue-ball-pen', 10),
+  ('204B', 'single-line-notebook', 4),
+  ('308C', 'lays-classic-salted', 5),
+  ('308C', 'lays-cream-and-onion', 5),
+  ('308C', 'sting-energy-250ml', 6),
+  ('308C', 'lotte-chocopie', 4),
+  ('308C', 'kurkure-masala-munch', 5),
+  ('308C', 'oreo-biscuit-pack', 4),
+  ('308C', 'red-bull-250ml', 2),
+  ('308C', 'blue-ball-pen', 8),
+  ('308C', 'single-line-notebook', 5),
+  ('308C', 'paper-boat-juice', 6),
+  ('412D', 'maggi-2-min-masala', 3),
+  ('412D', 'cadbury-dairy-milk-10', 6),
+  ('412D', 'amul-kool-milk', 4)
 ON CONFLICT (retailer_room, product_id) DO UPDATE SET
   quantity = EXCLUDED.quantity;

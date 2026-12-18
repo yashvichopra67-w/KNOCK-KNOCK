@@ -67,7 +67,7 @@ describe('Streak Spin Wheel & Admin Odds Configuration', () => {
     const repo = resetEngine(0.05); // 5% roll < default 10% win odds
     const buyer = await globalThis.__hosteldropEngine!.registerBuyerWithPhone({
       phone_number: '9777666555',
-      room_number: '620',
+      room_number: '620B',
     });
     await repo.upsertConsumerDevice({
       ...buyer,
@@ -107,7 +107,7 @@ describe('Streak Spin Wheel & Admin Odds Configuration', () => {
     expect(winJson.reward_title).toBe('Tata Surprise Gift Card');
     expect(winJson.consumer.current_streak).toBe(0);
     expect(winJson.spin_claim.status).toBe('pending');
-    expect(winJson.spin_claim.consumer_room).toBe('620');
+    expect(winJson.spin_claim.consumer_room).toBe('620B');
 
     // Immediate replay / refresh exploit fails because streak was already consumed
     const replayRes = await spinPost(
