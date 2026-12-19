@@ -8,6 +8,7 @@ interface OrderWebhookPayload {
     id?: string;
     retailer_room?: string;
     consumer_room?: string | null;
+    consumer_phone?: string | null;
     delivery_type?: string;
     total_payable_inr?: number;
     status?: string;
@@ -113,14 +114,29 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  const rawPhone = record.consumer_phone?.trim() || '';
+  const phoneDigits = rawPhone.replace(/\D/g, '');
+  const formattedPhone =
+    phoneDigits.length === 10
+      ? `+91 ${phoneDigits}`
+      : phoneDigits.length === 12 && phoneDigits.startsWith('91')
+        ? `+91 ${phoneDigits.slice(2)}`
+        : rawPhone || null;
+
   const detailsPart = itemsSummary
     ? `${amountLabel}${deliveryLabel} • ${itemsSummary}`
     : `${amountLabel}${deliveryLabel}`;
 
   const notificationPayload = JSON.stringify({
-    title: 'KNOCK-KNOCK: Incoming Request!',
-    body: `${detailsPart} — Tap to Accept or Decline.`,
+    title: formattedPhone
+      ? `KNOCK-KNOCK: New order from ${formattedPhone}`
+      : 'KNOCK-KNOCK: Incoming Request!',
+    body: formattedPhone
+      ? `Phone: ${formattedPhone} • ${detailsPart} — Tap to Accept or Decline.`
+      : `${detailsPart} — Tap to Accept or Decline.`,
     url: '/retailer',
+    order_id: record.id ?? null,
+    consumer_phone: rawPhone || null,
     tag: `order-${record.id ?? Date.now()}`,
   });
 

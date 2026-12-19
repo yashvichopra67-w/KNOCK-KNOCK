@@ -28,8 +28,10 @@ BEGIN
   v_phone := btrim(COALESCE(p_phone_number, ''));
   v_reason := btrim(COALESCE(p_reason, ''));
 
-  IF v_room !~ '^[0-9]{3}[ABC]$' THEN
-    RAISE EXCEPTION 'INVALID_INPUT: Room number must be 3 digits followed by A, B, or C (e.g., 611A).'
+  IF v_room !~ '^[1-9][0-9]{2}[ABCD]$'
+     OR substring(v_room FROM 1 FOR 3)::integer < 101
+     OR substring(v_room FROM 1 FOR 3)::integer > 930 THEN
+    RAISE EXCEPTION 'INVALID_INPUT: Enter a valid 4-character room number: 101–930 followed by A, B, C, or D (e.g., 714D).'
       USING ERRCODE = 'P0001';
   END IF;
 

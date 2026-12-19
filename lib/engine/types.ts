@@ -41,6 +41,7 @@ export type RetailerRequestStatus = 'pending' | 'approved' | 'declined';
 export interface RetailerVerificationRequest {
   id: string;
   room_number: string;
+  seller_name?: string;
   phone_number: string;
   reason?: string;
   status: RetailerRequestStatus;

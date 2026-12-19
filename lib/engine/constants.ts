@@ -76,7 +76,7 @@ export const DEFAULT_ADMIN_SMS_SENDERS: ReadonlyArray<{
 export const ROOM_NOT_AVAILABLE_MESSAGE =
   'Room number not available — this room number is already in use. Please coordinate with Admin (customer service).';
 export const ROOM_NUMBER_REGEX =
-  /^(?:10[1-9]|1[1-9][0-9]|[2-8][0-9]{2}|9[0-2][0-9]|930)[A-D]$/;
+  /^(?:10[1-9]|1[1-9][0-9]|[2-8][0-9]{2}|9[0-2][0-9]|930)[ABCD]$/;
 export const ROOM_NUMBER_FORMAT_HINT =
   'Enter a valid 4-character room number: 101–930 followed by A, B, C, or D (e.g., 714D).';
 export const RETAILER_ROOM_REGEX = ROOM_NUMBER_REGEX;

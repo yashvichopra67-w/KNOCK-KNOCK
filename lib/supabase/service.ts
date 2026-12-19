@@ -17,6 +17,7 @@ import {
   SECRET_LETTERS,
   SELLER_REFUSAL_FLAG_THRESHOLD,
   SELLER_REFUSAL_FLAG_WINDOW_MS,
+  extractIndian10DigitMobile,
   isValidProductCategory,
   normalizeProductCategory,
 } from '@/lib/engine/constants';
@@ -30,6 +31,7 @@ import {
   normalizePhoneNumber,
   normalizeRetailerApplicationRoom,
   normalizeRoomNumber,
+  phonesMatch,
   verifyPin,
 } from '@/lib/engine/crypto';
 import { EngineError, type EngineErrorCode } from '@/lib/engine/errors';
@@ -44,7 +46,6 @@ import {
   type SellerProductView,
   type VerifyHandoverResult,
 } from '@/lib/engine/engine';
-import { isPendingOrderStatus } from '@/lib/engine/types';
 import type {
   AdminAccountDirectoryEntry,
   AdminReassignRoomInput,
@@ -149,6 +150,19 @@ function mapRpcError(error: {
   }
 
   throw new Error(msg);
+}
+
+function isMissingRpcOrLegacyRoomCheck(
+  error: { code?: string | null; message?: string | null } | null | undefined
+): boolean {
+  if (!error) return false;
+  const msg = error.message ?? '';
+  return (
+    error.code === '42883' ||
+    msg.includes('Could not find the function') ||
+    msg.includes('A, B, or C') ||
+    msg.includes('^[0-9]{3}[ABC]$')
+  );
 }
 
 function isMissingColumnError(
@@ -537,7 +551,7 @@ export class SupabaseHostelDropService {
       retailerRow &&
       (!phoneNumber ||
         !retailerRow.phone_number ||
-        retailerRow.phone_number !== phoneNumber)
+        !phonesMatch(retailerRow.phone_number, phoneNumber))
     ) {
       throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
     }
@@ -545,7 +559,7 @@ export class SupabaseHostelDropService {
       consumerRow &&
       (!phoneNumber ||
         !consumerRow.phone_number ||
-        consumerRow.phone_number !== phoneNumber)
+        !phonesMatch(consumerRow.phone_number, phoneNumber))
     ) {
       throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
     }
@@ -631,7 +645,7 @@ export class SupabaseHostelDropService {
           .select('phone_number')
           .ilike('room_number', roomNumber)
           .maybeSingle();
-        if (conOwner && conOwner.phone_number !== phoneNumber) {
+        if (conOwner && !phonesMatch(conOwner.phone_number, phoneNumber)) {
           throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
         }
         throw new EngineError(
@@ -641,16 +655,17 @@ export class SupabaseHostelDropService {
       }
       if (
         existingRet.phone_number &&
-        existingRet.phone_number !== phoneNumber
+        !phonesMatch(existingRet.phone_number, phoneNumber)
       ) {
         throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
       }
     } else if (role === 'buyer' && roomNumber) {
       await this.assertRoomAvailableForPhone(roomNumber, phoneNumber);
+      const tenDigits = extractIndian10DigitMobile(phoneNumber);
       const { data: phoneBuyer } = await supabase
         .from('consumer_devices')
         .select('room_number')
-        .eq('phone_number', phoneNumber)
+        .in('phone_number', tenDigits ? [phoneNumber, tenDigits] : [phoneNumber])
         .maybeSingle();
       if (
         phoneBuyer?.room_number &&
@@ -811,10 +826,11 @@ export class SupabaseHostelDropService {
       await this.assertRoomAvailableForPhone(roomNumber, phoneNumber);
     }
 
+    const tenDigits = extractIndian10DigitMobile(phoneNumber);
     const { data: byPhone, error: phoneErr } = await supabase
       .from('consumer_devices')
       .select('*')
-      .eq('phone_number', phoneNumber)
+      .in('phone_number', tenDigits ? [phoneNumber, tenDigits] : [phoneNumber])
       .maybeSingle();
     if (phoneErr) throw new Error(phoneErr.message);
 
@@ -1003,11 +1019,7 @@ export class SupabaseHostelDropService {
     if (!rpcError && rpcData) {
       return rpcData as SpinRewardSettings;
     }
-    if (
-      rpcError &&
-      rpcError.code !== '42883' &&
-      !rpcError.message.includes('Could not find the function')
-    ) {
+    if (rpcError && !isMissingRpcOrLegacyRoomCheck(rpcError)) {
       mapRpcError(rpcError);
     }
 
@@ -1065,11 +1077,7 @@ export class SupabaseHostelDropService {
     if (!rpcError && rpcData) {
       return rpcData as SpinRewardSettings;
     }
-    if (
-      rpcError &&
-      rpcError.code !== '42883' &&
-      !rpcError.message.includes('Could not find the function')
-    ) {
+    if (rpcError && !isMissingRpcOrLegacyRoomCheck(rpcError)) {
       mapRpcError(rpcError);
     }
 
@@ -1103,11 +1111,7 @@ export class SupabaseHostelDropService {
     if (!rpcError && Array.isArray(rpcData)) {
       return rpcData as SpinRewardClaim[];
     }
-    if (
-      rpcError &&
-      rpcError.code !== '42883' &&
-      !rpcError.message.includes('Could not find the function')
-    ) {
+    if (rpcError && !isMissingRpcOrLegacyRoomCheck(rpcError)) {
       mapRpcError(rpcError);
     }
 
@@ -1564,6 +1568,12 @@ export class SupabaseHostelDropService {
         .update({ last_assigned_at: nowIso })
         .eq('room_number', chosen.room_number);
 
+      await this.linkConsumerPhoneAndRoomOnOrder({
+        deviceId: consumer.device_id,
+        consumerRoom: normConsumerRoom,
+        consumerPhone10: normalizedConsumerPhone,
+      });
+
       return {
         order: insertedOrder as Order,
         items: (insertedItems ?? itemRowsToInsert) as OrderItem[],
@@ -1578,6 +1588,108 @@ export class SupabaseHostelDropService {
       'NO_ELIGIBLE_RETAILER',
       'Concurrent orders depleted available stock. Please try again.'
     );
+  }
+
+  private async linkConsumerPhoneAndRoomOnOrder(params: {
+    deviceId: string;
+    consumerRoom: string | null;
+    consumerPhone10: string;
+  }): Promise<void> {
+    const supabase = getSupabaseAdminClient();
+    const phone10 = params.consumerPhone10;
+    const e164 = `+91${phone10}`;
+    const cleanRoom = params.consumerRoom?.trim()
+      ? params.consumerRoom.trim().toUpperCase()
+      : null;
+
+    const [{ data: devRow }, { data: phoneOwnerRow }] = await Promise.all([
+      supabase
+        .from('consumer_devices')
+        .select('device_id, room_number, phone_number')
+        .eq('device_id', params.deviceId)
+        .maybeSingle(),
+      supabase
+        .from('consumer_devices')
+        .select('device_id, room_number, phone_number')
+        .in('phone_number', [phone10, e164])
+        .maybeSingle(),
+    ]);
+
+    const currentDevice = devRow as {
+      device_id: string;
+      room_number: string | null;
+      phone_number: string | null;
+    } | null;
+    const phoneOwner = phoneOwnerRow as {
+      device_id: string;
+      room_number: string | null;
+      phone_number: string | null;
+    } | null;
+
+    let roomRetailerOwner: { room_number: string } | null = null;
+    let roomConsumerOwner: {
+      device_id: string;
+      room_number: string | null;
+      phone_number: string | null;
+    } | null = null;
+
+    if (cleanRoom) {
+      const [{ data: retRoom }, { data: conRoom }] = await Promise.all([
+        supabase
+          .from('retailers')
+          .select('room_number')
+          .ilike('room_number', cleanRoom)
+          .maybeSingle(),
+        supabase
+          .from('consumer_devices')
+          .select('device_id, room_number, phone_number')
+          .ilike('room_number', cleanRoom)
+          .maybeSingle(),
+      ]);
+      roomRetailerOwner = retRoom as { room_number: string } | null;
+      roomConsumerOwner = conRoom as {
+        device_id: string;
+        room_number: string | null;
+        phone_number: string | null;
+      } | null;
+    }
+
+    if (currentDevice) {
+      const patch: Partial<ConsumerDevice> = {};
+      if (
+        (!currentDevice.phone_number || !currentDevice.phone_number.trim()) &&
+        (!phoneOwner || phoneOwner.device_id === params.deviceId)
+      ) {
+        patch.phone_number = phone10;
+      }
+      if (
+        (!currentDevice.room_number || !currentDevice.room_number.trim()) &&
+        cleanRoom &&
+        !roomRetailerOwner &&
+        (!roomConsumerOwner || roomConsumerOwner.device_id === params.deviceId)
+      ) {
+        patch.room_number = cleanRoom;
+      }
+      if (Object.keys(patch).length > 0) {
+        await supabase
+          .from('consumer_devices')
+          .update(patch)
+          .eq('device_id', params.deviceId);
+      }
+    }
+
+    if (
+      roomConsumerOwner &&
+      roomConsumerOwner.device_id !== params.deviceId &&
+      (!roomConsumerOwner.phone_number ||
+        !roomConsumerOwner.phone_number.trim()) &&
+      (!phoneOwner || phoneOwner.device_id === roomConsumerOwner.device_id)
+    ) {
+      await supabase
+        .from('consumer_devices')
+        .update({ phone_number: phone10 })
+        .eq('device_id', roomConsumerOwner.device_id);
+    }
   }
 
   async placeOrder(input: PlaceOrderInput): Promise<BuyerOrderView> {
@@ -1643,6 +1755,11 @@ export class SupabaseHostelDropService {
         view.order.consumer_phone = normalizedPhone;
       }
     }
+    await this.linkConsumerPhoneAndRoomOnOrder({
+      deviceId: view.order.device_id || sanitizedInput.device_id,
+      consumerRoom: view.order.consumer_room ?? sanitizedInput.consumer_room ?? null,
+      consumerPhone10: normalizedPhone,
+    });
     this.notifyRetailerRoom(view.order.retailer_room, 'new_order');
     return view;
   }
@@ -2083,32 +2200,39 @@ export class SupabaseHostelDropService {
 
   async submitRetailerVerificationRequest(input: {
     room_number: string;
+    seller_name?: string;
     phone_number: string;
     reason?: string;
   }): Promise<RetailerVerificationRequest> {
     const roomNumber = normalizeRetailerApplicationRoom(input.room_number);
+    normalizeConsumerOrderPhone(input.phone_number);
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const sellerName = (input.seller_name ?? '').trim();
     const reason = (input.reason ?? '').trim();
     const supabase = getSupabaseAdminClient();
     const requestId = generateId('rreq');
 
     const { data: rpcData, error: rpcError } = await supabase.rpc(
       'submit_retailer_verification_request',
-      {
-        p_id: requestId,
-        p_room_number: roomNumber,
-        p_phone_number: phoneNumber,
-        p_reason: reason,
-      }
+      sellerName
+        ? {
+            p_id: requestId,
+            p_room_number: roomNumber,
+            p_phone_number: phoneNumber,
+            p_reason: reason,
+            p_seller_name: sellerName,
+          }
+        : {
+            p_id: requestId,
+            p_room_number: roomNumber,
+            p_phone_number: phoneNumber,
+            p_reason: reason,
+          }
     );
     if (!rpcError && rpcData) {
       return rpcData as RetailerVerificationRequest;
     }
-    if (
-      rpcError &&
-      rpcError.code !== '42883' &&
-      !rpcError.message.includes('Could not find the function')
-    ) {
+    if (rpcError && !isMissingRpcOrLegacyRoomCheck(rpcError)) {
       mapRpcError(rpcError);
     }
 
@@ -2135,7 +2259,7 @@ export class SupabaseHostelDropService {
     if (
       existingRetailer ||
       existingReq ||
-      (existingConsumer && existingConsumer.phone_number !== phoneNumber)
+      (existingConsumer && !phonesMatch(existingConsumer.phone_number, phoneNumber))
     ) {
       throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
     }
@@ -2171,6 +2295,7 @@ export class SupabaseHostelDropService {
     const row: RetailerVerificationRequest = {
       id: requestId,
       room_number: roomNumber,
+      seller_name: sellerName || undefined,
       phone_number: phoneNumber,
       reason,
       status: 'pending',
@@ -2180,12 +2305,25 @@ export class SupabaseHostelDropService {
 
     const { data, error } = await supabase
       .from('retailer_verification_requests')
-      .insert(row)
+      .insert(sellerName ? row : { ...row, seller_name: '' })
       .select('*')
       .single();
-    if (error && error.message.includes('reason')) {
-      const { reason: _omittedReason, ...legacyRow } = row;
-      void _omittedReason;
+    if (
+      error &&
+      (error.message.includes('reason') ||
+        isMissingColumnError(error, 'seller_name'))
+    ) {
+      const legacyRow: Record<string, unknown> = {
+        id: row.id,
+        room_number: row.room_number,
+        phone_number: row.phone_number,
+        status: row.status,
+        created_at: row.created_at,
+        reviewed_at: row.reviewed_at,
+      };
+      if (!error.message.includes('reason')) {
+        legacyRow.reason = row.reason;
+      }
       const retry = await supabase
         .from('retailer_verification_requests')
         .insert(legacyRow)
@@ -2216,11 +2354,7 @@ export class SupabaseHostelDropService {
         pin_setup_required: boolean;
       };
     }
-    if (
-      rpcError &&
-      rpcError.code !== '42883' &&
-      !rpcError.message.includes('Could not find the function')
-    ) {
+    if (rpcError && !isMissingRpcOrLegacyRoomCheck(rpcError)) {
       mapRpcError(rpcError);
     }
 
@@ -2292,11 +2426,7 @@ export class SupabaseHostelDropService {
         retailer: PublicRetailerView;
       };
     }
-    if (
-      rpcError &&
-      rpcError.code !== '42883' &&
-      !rpcError.message.includes('Could not find the function')
-    ) {
+    if (rpcError && !isMissingRpcOrLegacyRoomCheck(rpcError)) {
       mapRpcError(rpcError);
     }
 
@@ -2339,7 +2469,7 @@ export class SupabaseHostelDropService {
 
     if (
       existingRetailer ||
-      (existingConsumer && existingConsumer.phone_number !== req.phone_number)
+      (existingConsumer && !phonesMatch(existingConsumer.phone_number, req.phone_number))
     ) {
       throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
     }
@@ -2355,7 +2485,7 @@ export class SupabaseHostelDropService {
       .from('retailers')
       .insert({
         room_number: req.room_number,
-        seller_name: `Room ${req.room_number}`,
+        seller_name: req.seller_name?.trim() || `Room ${req.room_number}`,
         upi_id: '',
         phone_number: req.phone_number,
         phone_verified_at: nowIso,
@@ -2418,11 +2548,7 @@ export class SupabaseHostelDropService {
     if (!rpcError && rpcData) {
       return rpcData as { removed_id: string; room_number: string };
     }
-    if (
-      rpcError &&
-      rpcError.code !== '42883' &&
-      !rpcError.message.includes('Could not find the function')
-    ) {
+    if (rpcError && !isMissingRpcOrLegacyRoomCheck(rpcError)) {
       mapRpcError(rpcError);
     }
 
@@ -2741,22 +2867,11 @@ export class SupabaseHostelDropService {
       }
     }
 
-    const maskSellerOrderView = (v: SellerOrderView): SellerOrderView => ({
-      ...v,
-      order: isPendingOrderStatus(v.order.status)
-        ? { ...v.order, consumer_phone: null }
-        : v.order,
-    });
-
     return {
       ...dashboard,
-      active_order: activeOrders[0]
-        ? maskSellerOrderView(activeOrders[0])
-        : dashboard.active_order
-          ? maskSellerOrderView(dashboard.active_order)
-          : null,
-      active_orders: activeOrders.map(maskSellerOrderView),
-      recent_orders: (dashboard.recent_orders ?? []).map(maskSellerOrderView),
+      active_order: activeOrders[0] ?? dashboard.active_order ?? null,
+      active_orders: activeOrders,
+      recent_orders: dashboard.recent_orders ?? [],
       products: (dashboard.products ?? []).map((p) => ({
         ...p,
         category: normalizeProductCategory(p.category, p.id || p.name),
@@ -2840,6 +2955,7 @@ export class SupabaseHostelDropService {
       spinClaims,
       retailerRequests,
       credPreviewRes,
+      orderPhoneRes,
     ] = await Promise.all([
       supabase.from('retailers').select('*').order('room_number', { ascending: true }),
       supabase.from('consumer_devices').select('*'),
@@ -2873,6 +2989,12 @@ export class SupabaseHostelDropService {
       this.listSpinRewardClaims(),
       this.listRetailerVerificationRequestsForAdmin(),
       supabase.from('retailer_credentials').select('room_number, pin_encrypted'),
+      supabase
+        .from('orders')
+        .select('device_id, consumer_room, consumer_phone, created_at')
+        .not('consumer_phone', 'is', null)
+        .order('created_at', { ascending: false })
+        .limit(500),
     ]);
 
     if (retErr) throw new Error(retErr.message);
@@ -2887,6 +3009,12 @@ export class SupabaseHostelDropService {
       !isMissingColumnError(credPreviewRes.error, 'pin_encrypted')
     ) {
       throw new Error(credPreviewRes.error.message);
+    }
+    if (
+      orderPhoneRes.error &&
+      !isMissingColumnError(orderPhoneRes.error, 'consumer_phone')
+    ) {
+      throw new Error(orderPhoneRes.error.message);
     }
 
     const pinByRoom = new Map<string, string | null>();
@@ -2966,6 +3094,16 @@ export class SupabaseHostelDropService {
       )
     );
 
+    const directoryOrders = [
+      ...orderList,
+      ...((orderPhoneRes.data ?? []) as Array<{
+        device_id: string;
+        consumer_room?: string | null;
+        consumer_phone?: string | null;
+        created_at: string;
+      }>),
+    ];
+
     return {
       retailers: adminRetailers,
       retailer_requests: retailerRequests,
@@ -2973,6 +3111,8 @@ export class SupabaseHostelDropService {
       account_directory: buildAdminAccountDirectory({
         retailers: adminRetailers,
         consumers: sortedConsumers,
+        orders: directoryOrders,
+        retailerRequests,
         nowMs,
       }),
       flagged_orders: orderViews.filter((v) => v.order.is_flagged),

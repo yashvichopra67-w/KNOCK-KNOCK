@@ -1,5 +1,5 @@
 -- Retailer Verification Requests Queue & First-Access PIN Setup
--- Supports minimal Room Number (^[0-9]{3}[ABC]$) + Mobile Number onboarding
+-- Supports minimal Room Number (101–930 + A, B, C, or D, e.g., 714D) + Mobile Number onboarding
 -- with Admin live pop-up approval queue and first-access PIN + UPI setup.
 
 ALTER TABLE public.retailers

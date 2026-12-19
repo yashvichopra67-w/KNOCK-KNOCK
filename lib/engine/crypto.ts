@@ -68,6 +68,15 @@ export function normalizeConsumerOrderPhone(raw: string): string {
   return tenDigits;
 }
 
+export function phonesMatch(
+  a: string | null | undefined,
+  b: string | null | undefined
+): boolean {
+  const aDigits = a ? extractIndian10DigitMobile(a) : '';
+  const bDigits = b ? extractIndian10DigitMobile(b) : '';
+  return aDigits.length > 0 && aDigits === bDigits;
+}
+
 export function normalizePhoneNumber(raw: string): string {
   const cleaned = raw.replace(/[\s\-().]/g, '').trim();
   if (/^\d{10}$/.test(cleaned)) {

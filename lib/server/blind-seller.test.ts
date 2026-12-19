@@ -335,7 +335,7 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     );
   });
 
-  it('requires valid 10-digit consumer_phone at order placement, masks it before acceptance, and reveals it to retailer only after acceptance', async () => {
+  it('requires valid 10-digit consumer_phone at order placement and reveals it immediately to the matched retailer on pending and active orders while keeping storefront and other retailers isolated', async () => {
     const engine = globalThis.__hosteldropEngine!;
     await engine.updateRetailerSettings('204B', { is_open: false });
 
@@ -375,14 +375,24 @@ describe('Blind Storefront, Same-Seller Bundling & Post-Acceptance Reveal', () =
     const okJson = await okRes.json();
     const orderId = okJson.order_view.order.id as string;
 
-    // Masked on pending seller dashboard
+    // Revealed immediately to the matched retailer (101A) on pending incoming request
     const pendingDash = await engine.getSellerDashboardData('101A');
     const pendingOrder = pendingDash.active_orders.find(
       (o) => o.order.id === orderId
     );
-    expect(pendingOrder?.order.consumer_phone).toBeNull();
+    expect(pendingOrder?.order.consumer_phone).toBe('9876543210');
 
-    // Revealed to matched retailer once accepted
+    // Never leaked to other retailers or the public catalog storefront
+    const otherDash = await engine.getSellerDashboardData('204B');
+    expect(otherDash.active_orders.find((o) => o.order.id === orderId)).toBeUndefined();
+    expect(otherDash.recent_orders.find((o) => o.order.id === orderId)).toBeUndefined();
+
+    const catalogRes = await catalogGet(new NextRequest('http://localhost:3000/api/catalog'));
+    expect(catalogRes.status).toBe(200);
+    const catalogText = await catalogRes.text();
+    expect(catalogText).not.toContain('9876543210');
+
+    // Still visible to matched retailer once accepted
     await engine.acceptOrderBySeller(orderId, '101A');
     const activeDash = await engine.getSellerDashboardData('101A');
     const activeOrder = activeDash.active_orders.find(

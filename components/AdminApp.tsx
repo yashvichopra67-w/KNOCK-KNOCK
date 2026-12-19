@@ -606,58 +606,93 @@ export function AdminApp({
     data?.reward_claims.filter((c) => c.status === 'pending').length ?? 0;
 
   const directoryEntries: AdminAccountDirectoryEntry[] =
-    data?.account_directory ?? [
-      ...(data?.retailers ?? []).map((r) => ({
-        id: r.room_number,
-        role: 'retailer' as const,
-        room_number: r.room_number,
-        display_name: r.seller_name,
-        phone_number: r.phone_number ?? null,
-        phone_verified_at: r.phone_verified_at ?? null,
-        credit_balance_inr: r.credit_balance_inr,
-        unpaid_dues_inr: r.unpaid_dues_inr,
-        is_frozen: r.is_frozen,
-        is_blocked: Boolean(r.is_blocked),
-        freeze_reason: r.is_blocked
-          ? r.blocked_reason || 'Blocked by Admin'
-          : r.is_frozen
-            ? r.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR
-              ? `Frozen (Dues ≥ ₹${RETAILER_FREEZE_DUES_THRESHOLD_INR})`
-              : 'Weekly Khata Frozen'
-            : null,
-        streak_count: 0,
-        strikes_count: 0,
-        pin_used: r.pin_used ?? null,
-        pin_setup_required: Boolean(r.pin_setup_required),
-      })),
-      ...(data?.consumers ?? []).map((c) => {
-        const strikeFrozen =
-          c.frozen_until !== null &&
-          nowMs > 0 &&
-          new Date(c.frozen_until).getTime() > nowMs;
-        return {
-          id: c.device_id,
-          role: 'consumer' as const,
-          room_number: c.room_number ?? null,
-          display_name: c.display_name || 'Buyer Account',
-          phone_number: c.phone_number ?? null,
-          phone_verified_at: c.phone_verified_at ?? null,
-          credit_balance_inr: 0,
-          unpaid_dues_inr: 0,
-          is_frozen: strikeFrozen || Boolean(c.is_blocked),
-          is_blocked: Boolean(c.is_blocked),
-          freeze_reason: c.is_blocked
-            ? c.blocked_reason || 'Blocked by Admin'
-            : strikeFrozen
-              ? 'Strike Frozen (24h)'
-              : null,
-          streak_count: c.current_streak,
-          strikes_count: c.strikes_count,
-          pin_used: null,
-          pin_setup_required: false,
-        };
-      }),
-    ];
+    data?.account_directory ?? (() => {
+      const orderPhoneByDevice = new Map<string, string>();
+      const orderPhoneByRoom = new Map<string, string>();
+      for (const oView of data?.recent_orders ?? []) {
+        const oPhone = oView.order.consumer_phone?.trim();
+        const oRoom = oView.order.consumer_room?.trim().toUpperCase();
+        if (oPhone && !orderPhoneByDevice.has(oView.order.device_id)) {
+          orderPhoneByDevice.set(oView.order.device_id, oPhone);
+        }
+        if (oPhone && oRoom && !orderPhoneByRoom.has(oRoom)) {
+          orderPhoneByRoom.set(oRoom, oPhone);
+        }
+      }
+      const reqPhoneByRoom = new Map<string, string>();
+      for (const req of data?.retailer_requests ?? []) {
+        const rRoom = req.room_number?.trim().toUpperCase();
+        const rPhone = req.phone_number?.trim();
+        if (rRoom && rPhone && !reqPhoneByRoom.has(rRoom)) {
+          reqPhoneByRoom.set(rRoom, rPhone);
+        }
+      }
+      return [
+        ...(data?.retailers ?? []).map((r) => {
+          const roomKey = r.room_number.trim().toUpperCase();
+          return {
+            id: r.room_number,
+            role: 'retailer' as const,
+            room_number: r.room_number,
+            display_name: r.seller_name,
+            phone_number:
+              r.phone_number?.trim() ||
+              orderPhoneByRoom.get(roomKey) ||
+              reqPhoneByRoom.get(roomKey) ||
+              null,
+            phone_verified_at: r.phone_verified_at ?? null,
+            credit_balance_inr: r.credit_balance_inr,
+            unpaid_dues_inr: r.unpaid_dues_inr,
+            is_frozen: r.is_frozen,
+            is_blocked: Boolean(r.is_blocked),
+            freeze_reason: r.is_blocked
+              ? r.blocked_reason || 'Blocked by Admin'
+              : r.is_frozen
+                ? r.unpaid_dues_inr >= RETAILER_FREEZE_DUES_THRESHOLD_INR
+                  ? `Frozen (Dues ≥ ₹${RETAILER_FREEZE_DUES_THRESHOLD_INR})`
+                  : 'Weekly Khata Frozen'
+                : null,
+            streak_count: 0,
+            strikes_count: 0,
+            pin_used: r.pin_used ?? null,
+            pin_setup_required: Boolean(r.pin_setup_required),
+          };
+        }),
+        ...(data?.consumers ?? []).map((c) => {
+          const strikeFrozen =
+            c.frozen_until !== null &&
+            nowMs > 0 &&
+            new Date(c.frozen_until).getTime() > nowMs;
+          const roomKey = c.room_number?.trim().toUpperCase();
+          return {
+            id: c.device_id,
+            role: 'consumer' as const,
+            room_number: c.room_number ?? null,
+            display_name: c.display_name || 'Buyer Account',
+            phone_number:
+              c.phone_number?.trim() ||
+              orderPhoneByDevice.get(c.device_id) ||
+              (roomKey ? orderPhoneByRoom.get(roomKey) : undefined) ||
+              (roomKey ? reqPhoneByRoom.get(roomKey) : undefined) ||
+              null,
+            phone_verified_at: c.phone_verified_at ?? null,
+            credit_balance_inr: 0,
+            unpaid_dues_inr: 0,
+            is_frozen: strikeFrozen || Boolean(c.is_blocked),
+            is_blocked: Boolean(c.is_blocked),
+            freeze_reason: c.is_blocked
+              ? c.blocked_reason || 'Blocked by Admin'
+              : strikeFrozen
+                ? 'Strike Frozen (24h)'
+                : null,
+            streak_count: c.current_streak,
+            strikes_count: c.strikes_count,
+            pin_used: null,
+            pin_setup_required: false,
+          };
+        }),
+      ];
+    })();
 
   const dirQuery = directorySearch.trim().toLowerCase();
   const filteredDirectoryEntries = directoryEntries.filter((entry) => {
@@ -902,6 +937,9 @@ export function AdminApp({
                     >
                       <div className="min-w-0">
                         <p className="font-black text-[var(--hd-text)]">
+                          {req.seller_name?.trim()
+                            ? `${req.seller_name} — `
+                            : ''}
                           Room{' '}
                           <span className="font-mono text-[#0C831F] dark:text-[#06B6D4]">
                             {req.room_number}
@@ -1440,6 +1478,11 @@ export function AdminApp({
                           <span className="font-mono text-sm font-black">
                             Room {req.room_number}
                           </span>
+                          {req.seller_name?.trim() && (
+                            <span className="font-bold text-[var(--hd-text)]">
+                              ({req.seller_name})
+                            </span>
+                          )}
                           <span className="font-mono text-xs font-bold text-[var(--hd-text-secondary)]">
                             {req.phone_number}
                           </span>

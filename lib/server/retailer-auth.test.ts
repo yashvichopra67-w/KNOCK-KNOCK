@@ -1535,4 +1535,229 @@ describe('Bcrypt PIN Hashing & Retailer JWT Auth', () => {
     expect(col3Idx).toBeGreaterThan(col2Idx);
     expect(col4Idx).toBeGreaterThan(col3Idx);
   });
+
+  it('accepts 101A–930D (including 930D) on /api/retailer/request, rejects out-of-range/bad-suffix rooms with unified hint, and verifies 0009/0018 SQL have no A/B/C-only regex', async () => {
+    const req930D = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        room_number: ' 930d ',
+        phone_number: '9777666555',
+      })
+    );
+    expect(req930D.status).toBe(201);
+    const json930D = await req930D.json();
+    expect(json930D.request.room_number).toBe('930D');
+
+    for (const invalidRoom of ['714', '714E', '014A', '100A', '931B']) {
+      const badRes = await retailerRequestPost(
+        makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+          room_number: invalidRoom,
+          phone_number: '9777666554',
+        })
+      );
+      expect(badRes.status).toBe(400);
+      const badJson = await badRes.json();
+      expect(badJson.error).toBe(
+        'Enter a valid 4-character room number: 101–930 followed by A, B, C, or D (e.g., 714D).'
+      );
+    }
+
+    const sql0009 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0009_retailer_verification_requests_rpcs.sql'
+      ),
+      'utf8'
+    );
+    expect(sql0009).not.toContain('A, B, or C');
+    expect(sql0009).not.toContain('^[0-9]{3}[ABC]$');
+    expect(sql0009).toContain('101–930 followed by A, B, C, or D');
+
+    // "Create a Seller / Create an ID" persists seller_name, normalizes 714d -> 714D, and validates Indian mobile
+    const badPhoneRes = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        seller_name: 'Bad Phone Mart',
+        room_number: '714d',
+        phone_number: '5551234567',
+      })
+    );
+    expect(badPhoneRes.status).toBe(400);
+    expect((await badPhoneRes.json()).error).toBe(
+      'Enter a valid 10-digit mobile number'
+    );
+
+    const createSellerRes = await retailerRequestPost(
+      makeJsonRequest('http://localhost:3000/api/retailer/request', 'POST', {
+        seller_name: 'Midnight Munchies',
+        room_number: '714d',
+        phone_number: '9777666444',
+      })
+    );
+    expect(createSellerRes.status).toBe(201);
+    const createSellerJson = await createSellerRes.json();
+    expect(createSellerJson.request.room_number).toBe('714D');
+    expect(createSellerJson.request.seller_name).toBe('Midnight Munchies');
+
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+    const approveSellerRes = await adminPost(
+      makeJsonRequest(
+        'http://localhost:3000/api/admin',
+        'POST',
+        {
+          action: 'approve_retailer_request',
+          request_id: createSellerJson.request.id,
+        },
+        { cookie: adminCookie }
+      )
+    );
+    expect(approveSellerRes.status).toBe(200);
+    const approveSellerJson = await approveSellerRes.json();
+    expect(approveSellerJson.retailer.room_number).toBe('714D');
+    expect(approveSellerJson.retailer.seller_name).toBe('Midnight Munchies');
+
+    const sql0022 = readFileSync(
+      resolve(
+        process.cwd(),
+        'supabase/migrations/0022_retailer_request_seller_name.sql'
+      ),
+      'utf8'
+    );
+    expect(sql0022).toContain('ADD COLUMN IF NOT EXISTS seller_name');
+    expect(sql0022).toContain('_is_valid_room_number');
+  });
+
+  it('links submitted consumer_phone to consumer account on order creation and resolves phone numbers across orders and seller requests in /api/admin account_directory', async () => {
+    const adminCookie = `${ADMIN_COOKIE_NAME}=${computeAdminSessionToken('test-admin-key-sms')}`;
+    const engine = globalThis.__hosteldropEngine!;
+    const repo = globalThis.__hosteldropRepository!;
+
+    // 1. Guest consumer places a Room-to-Room order with consumer_phone -> linked onto consumer_devices & shown in /api/admin
+    const orderRes = await ordersPost(
+      makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
+        device_id: 'dev-dir-guest-1',
+        delivery_type: 'delivery',
+        consumer_room: '718D',
+        consumer_phone: '+91 98111-22334',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+    expect(orderRes.status).toBe(201);
+
+    // 2. Historical device with null phone_number & null room_number but an existing order + retailer missing profile phone with a verification request
+    await repo.upsertConsumerDevice({
+      device_id: 'dev-dir-legacy-1',
+      room_number: null,
+      display_name: null,
+      phone_number: null,
+      phone_verified_at: null,
+      is_blocked: false,
+      blocked_reason: null,
+      current_streak: 0,
+      strikes_count: 0,
+      last_strike_at: null,
+      frozen_until: null,
+      recent_seller_rooms: [],
+      refusal_timestamps: [],
+    });
+    await repo.createOrder(
+      {
+        id: 'ord_legacy_dir_1',
+        device_id: 'dev-dir-legacy-1',
+        retailer_room: '101A',
+        delivery_type: 'delivery',
+        delivery_fee_inr: 5,
+        consumer_room: '720A',
+        consumer_phone: '9822233445',
+        subtotal_inr: 20,
+        total_payable_inr: 25,
+        commission_inr: 1,
+        status: 'completed',
+        rerouted_from_order_id: null,
+        wrong_attempts: 0,
+        is_flagged: false,
+        created_at: new Date().toISOString(),
+        expires_at: new Date().toISOString(),
+        accepted_at: new Date().toISOString(),
+        completed_at: new Date().toISOString(),
+      },
+      [
+        {
+          id: 'item_legacy_dir_1',
+          order_id: 'ord_legacy_dir_1',
+          product_id: 'maggi-2-min-masala',
+          product_name: 'Maggi 2-Min Masala',
+          unit_price_inr: 20,
+          quantity: 1,
+          line_total_inr: 20,
+        },
+      ],
+      { order_id: 'ord_legacy_dir_1', letter: 'A' }
+    );
+
+    const r204 = await repo.getRetailerByRoom('204B');
+    await repo.upsertRetailer({
+      ...r204!,
+      phone_number: null,
+      phone_verified_at: null,
+    });
+    await repo.upsertRetailerVerificationRequest({
+      id: 'rreq_204b_hist',
+      room_number: '204B',
+      phone_number: '+919833344556',
+      reason: 'Fallback seller phone check',
+      status: 'approved',
+      created_at: new Date().toISOString(),
+      reviewed_at: new Date().toISOString(),
+    });
+
+    // 3. Verified consumer whose phone_number is already set keeps their verified profile phone even if placing an order with a different number
+    await engine.registerBuyerWithPhone({
+      phone_number: '9844455667',
+      room_number: '721B',
+      preferred_device_id: 'dev-dir-verified-1',
+    });
+    await ordersPost(
+      makeJsonRequest('http://localhost:3000/api/orders', 'POST', {
+        device_id: 'dev-dir-verified-1',
+        delivery_type: 'pickup',
+        consumer_phone: '9855566778',
+        items: [{ product_id: 'maggi-2-min-masala', quantity: 1 }],
+      })
+    );
+
+    const adminRes = await adminGet(
+      new NextRequest('http://localhost:3000/api/admin', {
+        headers: { cookie: adminCookie },
+      })
+    );
+    expect(adminRes.status).toBe(200);
+    const adminJson = await adminRes.json();
+    const directory = adminJson.account_directory as Array<{
+      id: string;
+      role: string;
+      room_number: string | null;
+      phone_number: string | null;
+    }>;
+
+    const guestEntry = directory.find(
+      (d) => d.role === 'consumer' && d.id === 'dev-dir-guest-1'
+    );
+    expect(guestEntry?.room_number).toBe('718D');
+    expect(guestEntry?.phone_number).toBe('9811122334');
+
+    const legacyEntry = directory.find(
+      (d) => d.role === 'consumer' && d.id === 'dev-dir-legacy-1'
+    );
+    expect(legacyEntry?.room_number).toBe('720A');
+    expect(legacyEntry?.phone_number).toBe('9822233445');
+
+    const r204Entry = directory.find(
+      (d) => d.role === 'retailer' && d.room_number === '204B'
+    );
+    expect(r204Entry?.phone_number).toBe('+919833344556');
+
+    const verifiedEntry = directory.find(
+      (d) => d.role === 'consumer' && d.id === 'dev-dir-verified-1'
+    );
+    expect(verifiedEntry?.phone_number).toBe('+919844455667');
+  });
 });

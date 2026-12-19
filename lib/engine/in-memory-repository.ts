@@ -4,6 +4,7 @@ import {
   DEFAULT_SPIN_REWARD_TITLE,
   DEFAULT_SPIN_WIN_PROBABILITY_PCT,
 } from './constants';
+import { phonesMatch } from './crypto';
 import { EngineError } from './errors';
 import type {
   EngineRepository,
@@ -441,7 +442,7 @@ export class InMemoryRepository implements EngineRepository {
 
   async getConsumerByPhone(phoneNumber: string): Promise<ConsumerDevice | null> {
     for (const d of this.consumerDevices.values()) {
-      if (d.phone_number && d.phone_number === phoneNumber) {
+      if (d.phone_number && phonesMatch(d.phone_number, phoneNumber)) {
         return clone(d);
       }
     }

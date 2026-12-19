@@ -41,3 +41,33 @@ export function formatCountdown(totalSeconds: number): string {
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
+
+export function formatIndianPhoneDisplay(
+  rawPhone: string | null | undefined
+): string | null {
+  if (!rawPhone) return null;
+  const trimmed = rawPhone.trim();
+  if (!trimmed) return null;
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length === 10) {
+    return `+91 ${digits}`;
+  }
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return `+91 ${digits.slice(2)}`;
+  }
+  return trimmed;
+}
+
+export function formatIndianPhoneHref(
+  rawPhone: string | null | undefined
+): string | null {
+  if (!rawPhone) return null;
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length === 10) {
+    return `tel:+91${digits}`;
+  }
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return `tel:+${digits}`;
+  }
+  return digits ? `tel:${digits}` : null;
+}

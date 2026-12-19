@@ -12,6 +12,7 @@ import {
 } from '@/lib/engine/types';
 import type { SellerProductView } from '@/lib/engine/engine';
 import {
+  CONSUMER_PHONE_FORMAT_HINT,
   PENDING_REQUEST_EXPIRY_MS,
   RETAILER_FREEZE_DUES_THRESHOLD_INR,
   RETAILER_OUT_OF_STOCK_PENALTY_INR,
@@ -19,8 +20,15 @@ import {
   RETAILER_ROOM_REGEX,
   SELLER_ALERT_CHIME_DURATION_MS,
   WEEKLY_KHATA_CYCLE_DAYS,
+  isValidConsumerPhone,
 } from '@/lib/engine/constants';
-import { formatCountdown, formatISTDateTime, formatISTTime } from '@/lib/format';
+import {
+  formatCountdown,
+  formatIndianPhoneDisplay,
+  formatIndianPhoneHref,
+  formatISTDateTime,
+  formatISTTime,
+} from '@/lib/format';
 import { buildCustomerWhatsAppUrl } from '@/lib/whatsapp';
 import {
   getSupabaseBrowserClient,
@@ -161,6 +169,7 @@ export function SellerApp() {
   const [authTab, setAuthTab] = useState<'signin' | 'register'>('signin');
   const [roomInput, setRoomInput] = useState('');
   const [pinInput, setPinInput] = useState('');
+  const [regSellerName, setRegSellerName] = useState('');
   const [regRoom, setRegRoom] = useState('');
   const [regPhone, setRegPhone] = useState('');
   const [regReason, setRegReason] = useState('');
@@ -471,17 +480,28 @@ export function SellerApp() {
             .map((o) => `#${o.order.id.slice(-6)}`)
             .join(', ');
           const summaryItems = newlyArrivedPendingOrders
-            .map(
-              (o) =>
-                `#${o.order.id.slice(-6)} (${o.order.delivery_type === 'delivery' ? `Room ${o.order.consumer_room}` : 'Pickup'}, ₹${o.order.total_payable_inr})`
-            )
+            .map((o) => {
+              const phoneDisplay = formatIndianPhoneDisplay(
+                o.order.consumer_phone
+              );
+              const phonePart = phoneDisplay ? `Phone: ${phoneDisplay} • ` : '';
+              return `#${o.order.id.slice(-6)} (${phonePart}${o.order.delivery_type === 'delivery' ? `Room ${o.order.consumer_room}` : 'Pickup'}, ₹${o.order.total_payable_inr})`;
+            })
             .join(' • ');
+          const firstPhone =
+            count === 1
+              ? formatIndianPhoneDisplay(
+                  newlyArrivedPendingOrders[0]?.order.consumer_phone
+                )
+              : null;
           const newToast = {
             id: `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             title:
               count > 1
                 ? `${count} new orders arrived simultaneously!`
-                : `New incoming order ${summaryIds}`,
+                : firstPhone
+                  ? `New order from ${firstPhone} (${summaryIds})`
+                  : `New incoming order ${summaryIds}`,
             detail: summaryItems,
             orderIds: newlyArrivedPendingIds,
           };
@@ -707,11 +727,12 @@ export function SellerApp() {
   useEffect(() => {
     if (!loggedInRoom || !isOpen) return;
     const heartbeat = setInterval(() => {
+      if (!loggedInRoom) return;
       void fetch('/api/seller/heartbeat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ room_number: loggedInRoom }),
-      });
+      }).catch(() => {});
     }, 60_000);
     return () => clearInterval(heartbeat);
   }, [loggedInRoom, isOpen]);
@@ -828,11 +849,22 @@ export function SellerApp() {
   const normalizedRegRoom = regRoom.trim().replace(/\s+/g, '').toUpperCase();
   const isRegRoomValid =
     normalizedRegRoom.length === 0 || RETAILER_ROOM_REGEX.test(normalizedRegRoom);
+  const isRegPhoneEmptyOrValid =
+    regPhone.trim().length === 0 || isValidConsumerPhone(regPhone);
 
   const handleSendRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedSellerName = regSellerName.trim();
+    if (!trimmedSellerName) {
+      setMessage({ type: 'error', text: 'Seller Name is required.' });
+      return;
+    }
     if (!RETAILER_ROOM_REGEX.test(normalizedRegRoom)) {
       setMessage({ type: 'error', text: RETAILER_ROOM_FORMAT_HINT });
+      return;
+    }
+    if (!isValidConsumerPhone(regPhone)) {
+      setMessage({ type: 'error', text: CONSUMER_PHONE_FORMAT_HINT });
       return;
     }
     unlockAudio();
@@ -843,6 +875,7 @@ export function SellerApp() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          seller_name: trimmedSellerName,
           room_number: normalizedRegRoom,
           phone_number: regPhone.trim(),
           reason: regReason.trim() || undefined,
@@ -858,6 +891,7 @@ export function SellerApp() {
       }
       const submittedRoom = json.request.room_number as string;
       setPendingRequestRoom(submittedRoom);
+      setRegSellerName('');
       setRegRoom('');
       setRegPhone('');
       setRegReason('');
@@ -1147,7 +1181,7 @@ export function SellerApp() {
       return;
     }
     if (cleanUpi && !cleanUpi.includes('@')) {
-      const errMsg = 'Enter a valid UPI ID (e.g. room611a@upi).';
+      const errMsg = 'Enter a valid UPI ID (e.g. room714d@upi).';
       setMessage({ type: 'error', text: errMsg });
       setScopedFeedback('settings-profile', { state: 'error', text: errMsg });
       return;
@@ -1831,6 +1865,12 @@ export function SellerApp() {
               {pendingOrders.map((pendingView, idx) => {
                 const pendingExpiresInSec = getPendingExpiresInSec(pendingView);
                 const isOrderBusy = Boolean(busyOrderIds[pendingView.order.id]);
+                const phoneDisplay = formatIndianPhoneDisplay(
+                  pendingView.order.consumer_phone
+                );
+                const phoneHref = formatIndianPhoneHref(
+                  pendingView.order.consumer_phone
+                );
                 return (
                   <div
                     key={pendingView.order.id}
@@ -1848,6 +1888,23 @@ export function SellerApp() {
                         <span className="font-mono text-[11px] font-black text-amber-800 dark:text-amber-300">
                           {formatCountdown(pendingExpiresInSec)}
                         </span>
+                        {phoneDisplay && (
+                          <span className="text-[11px] font-bold text-[var(--hd-text)]">
+                            • Phone:{' '}
+                            {phoneHref ? (
+                              <a
+                                href={phoneHref}
+                                className="font-mono font-black underline decoration-dotted underline-offset-2"
+                              >
+                                {phoneDisplay}
+                              </a>
+                            ) : (
+                              <span className="font-mono font-black">
+                                {phoneDisplay}
+                              </span>
+                            )}
+                          </span>
+                        )}
                         <span className="text-[11px] font-semibold text-[var(--hd-text-secondary)]">
                           •{' '}
                           {pendingView.order.delivery_type === 'delivery'
@@ -1933,7 +1990,7 @@ export function SellerApp() {
                     : 'text-[var(--hd-text-secondary)]'
                 }`}
               >
-                Join as Retailer
+                Create a Seller
               </button>
             </div>
 
@@ -2158,6 +2215,19 @@ export function SellerApp() {
                     {busy ? 'Signing in...' : 'Sign In'}
                   </button>
                 </form>
+
+                <div className="mt-3 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthTab('register');
+                      setMessage(null);
+                    }}
+                    className="text-xs font-extrabold text-[#0C831F] underline decoration-dotted underline-offset-4 hover:opacity-85 dark:text-[#06B6D4]"
+                  >
+                    New here? Create a Seller / Create an ID
+                  </button>
+                </div>
               </>
             ) : pendingRequestRoom ? (
               <div className="mt-4 space-y-3">
@@ -2168,8 +2238,8 @@ export function SellerApp() {
                   Request Sent for Room {pendingRequestRoom}
                 </h1>
                 <p className="text-xs text-[var(--hd-text-secondary)]">
-                  Your Room Number and Mobile Number have been sent to Admin and
-                  are waiting for Admin approval. Once Admin clicks{' '}
+                  Your Seller Name, Room Number, and Mobile Number have been sent
+                  to Admin and are waiting for Admin approval. Once Admin clicks{' '}
                   <strong>Approve</strong> on the Admin dashboard, this screen
                   will automatically prompt you to set your 4-digit PIN.
                 </p>
@@ -2189,13 +2259,34 @@ export function SellerApp() {
               </div>
             ) : (
               <>
-                <h1 className="mt-4 text-xl font-black">Join as a Retailer</h1>
+                <h1 className="mt-4 text-xl font-black">
+                  Create a Seller / Create an ID
+                </h1>
                 <p className="mt-1 text-xs text-[var(--hd-text-secondary)]">
-                  Enter your Room Number and Mobile Number to send a
-                  verification request to Admin.
+                  Enter your Seller Name, Room Number, and 10-digit Mobile Number
+                  to send your ID creation request to Admin.
                 </p>
 
                 <form onSubmit={handleSendRequest} className="mt-4 space-y-3">
+                  <div>
+                    <label
+                      htmlFor="reg-seller-name"
+                      className="block text-xs font-bold text-[var(--hd-text-secondary)]"
+                    >
+                      Seller Name
+                    </label>
+                    <input
+                      id="reg-seller-name"
+                      type="text"
+                      required
+                      maxLength={60}
+                      placeholder="e.g. Midnight Munchies"
+                      value={regSellerName}
+                      onChange={(e) => setRegSellerName(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-semibold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                    />
+                  </div>
+
                   <div>
                     <label
                       htmlFor="reg-room"
@@ -2232,9 +2323,7 @@ export function SellerApp() {
                           : 'text-[var(--hd-text-secondary)]'
                       }`}
                     >
-                      {!isRegRoomValid
-                        ? RETAILER_ROOM_FORMAT_HINT
-                        : RETAILER_ROOM_FORMAT_HINT}
+                      {RETAILER_ROOM_FORMAT_HINT}
                     </p>
                   </div>
 
@@ -2253,12 +2342,23 @@ export function SellerApp() {
                       placeholder="e.g. 9876543210"
                       value={regPhone}
                       onChange={(e) => setRegPhone(e.target.value)}
-                      className="mt-1 w-full rounded-xl border border-[var(--hd-border)] bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none focus:border-[#0C831F] dark:focus:border-[#06B6D4]"
+                      aria-invalid={!isRegPhoneEmptyOrValid}
+                      className={`mt-1 w-full rounded-xl border bg-[var(--hd-bg)] px-3 py-2.5 text-sm font-bold outline-none ${
+                        !isRegPhoneEmptyOrValid
+                          ? 'border-red-500 focus:border-red-500'
+                          : 'border-[var(--hd-border)] focus:border-[#0C831F] dark:focus:border-[#06B6D4]'
+                      }`}
                     />
-                    <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
-                      1 retailer account per mobile number. Admin will verify
-                      offline before approving.
-                    </p>
+                    {!isRegPhoneEmptyOrValid ? (
+                      <p className="mt-1 text-[11px] font-semibold text-red-600 dark:text-red-400">
+                        {CONSUMER_PHONE_FORMAT_HINT}
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-[var(--hd-text-secondary)]">
+                        10-digit Indian mobile number • 1 retailer account per
+                        mobile number.
+                      </p>
+                    )}
                   </div>
 
                   <div>
@@ -2283,12 +2383,13 @@ export function SellerApp() {
                     type="submit"
                     disabled={
                       busy ||
+                      !regSellerName.trim() ||
                       !RETAILER_ROOM_REGEX.test(normalizedRegRoom) ||
-                      !regPhone.trim()
+                      !isValidConsumerPhone(regPhone)
                     }
                     className="w-full rounded-xl bg-[#0C831F] px-4 py-3 text-sm font-extrabold text-white transition active:scale-[0.99] disabled:opacity-50 dark:bg-[#06B6D4] dark:text-[#0B1120]"
                   >
-                    {busy ? 'Sending Request...' : 'Send Request'}
+                    {busy ? 'Creating Seller ID...' : 'Create Seller ID'}
                   </button>
                 </form>
               </>
@@ -2711,6 +2812,12 @@ export function SellerApp() {
                         busyOrderIds[pendingView.order.id]
                       );
                       const isUrgent = pendingExpiresInSec <= 60;
+                      const phoneDisplay = formatIndianPhoneDisplay(
+                        pendingView.order.consumer_phone
+                      );
+                      const phoneHref = formatIndianPhoneHref(
+                        pendingView.order.consumer_phone
+                      );
                       return (
                         <article
                           key={pendingView.order.id}
@@ -2738,6 +2845,24 @@ export function SellerApp() {
                                   ? `Room-to-Room Service (Room ${pendingView.order.consumer_room})`
                                   : 'Self-Pickup at Your Room'}
                               </p>
+                              {phoneDisplay && (
+                                <p className="mt-1 text-xs font-bold text-[var(--hd-text)]">
+                                  Phone:{' '}
+                                  {phoneHref ? (
+                                    <a
+                                      href={phoneHref}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="font-mono font-black underline decoration-dotted underline-offset-2"
+                                    >
+                                      {phoneDisplay}
+                                    </a>
+                                  ) : (
+                                    <span className="font-mono font-black">
+                                      {phoneDisplay}
+                                    </span>
+                                  )}
+                                </p>
+                              )}
                             </div>
                             <div className="text-right">
                               <p
@@ -2895,10 +3020,17 @@ export function SellerApp() {
                                   <span className="font-bold text-[var(--hd-text)]">
                                     Buyer Mobile:{' '}
                                     <a
-                                      href={`tel:${activeView.order.consumer_phone}`}
+                                      href={
+                                        formatIndianPhoneHref(
+                                          activeView.order.consumer_phone
+                                        ) ||
+                                        `tel:${activeView.order.consumer_phone}`
+                                      }
                                       className="font-mono font-black underline decoration-dotted underline-offset-2"
                                     >
-                                      {activeView.order.consumer_phone}
+                                      {formatIndianPhoneDisplay(
+                                        activeView.order.consumer_phone
+                                      ) || activeView.order.consumer_phone}
                                     </a>
                                   </span>
                                   {customerWhatsAppUrl && (
@@ -3750,6 +3882,12 @@ export function SellerApp() {
                 );
                 const expiresInSec = getPendingExpiresInSec(popupView);
                 const isOrderBusy = Boolean(busyOrderIds[popupView.order.id]);
+                const phoneDisplay = formatIndianPhoneDisplay(
+                  popupView.order.consumer_phone
+                );
+                const phoneHref = formatIndianPhoneHref(
+                  popupView.order.consumer_phone
+                );
                 return (
                   <div
                     key={popupView.order.id}
@@ -3768,6 +3906,23 @@ export function SellerApp() {
                             ? `Room-to-Room Service (Room ${popupView.order.consumer_room})`
                             : 'Self-Pickup'}
                         </p>
+                        {phoneDisplay && (
+                          <p className="mt-0.5 text-[11px] font-bold text-[var(--hd-text)]">
+                            New order from{' '}
+                            {phoneHref ? (
+                              <a
+                                href={phoneHref}
+                                className="font-mono font-black underline decoration-dotted underline-offset-2"
+                              >
+                                {phoneDisplay}
+                              </a>
+                            ) : (
+                              <span className="font-mono font-black">
+                                {phoneDisplay}
+                              </span>
+                            )}
+                          </p>
+                        )}
                       </div>
                       <div className="text-right">
                         <p className="font-mono text-[11px] font-black text-amber-900 dark:text-amber-300">

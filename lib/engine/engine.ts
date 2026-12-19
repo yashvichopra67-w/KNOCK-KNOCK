@@ -36,6 +36,7 @@ import {
   normalizePhoneNumber,
   normalizeRetailerApplicationRoom,
   normalizeRoomNumber,
+  phonesMatch,
   pickRandomSecretLetter,
   verifyPin,
 } from './crypto';
@@ -170,12 +171,75 @@ export interface AdminRetailerSummary extends PublicRetailerView {
 export function buildAdminAccountDirectory(params: {
   retailers: AdminRetailerSummary[];
   consumers: ConsumerDevice[];
+  orders?: Array<{
+    device_id: string;
+    consumer_room?: string | null;
+    consumer_phone?: string | null;
+    created_at: string;
+  }>;
+  retailerRequests?: RetailerVerificationRequest[];
   nowMs?: number;
 }): AdminAccountDirectoryEntry[] {
   const nowMs = params.nowMs ?? Date.now();
   const entries: AdminAccountDirectoryEntry[] = [];
+  const nonEmpty = (v: string | null | undefined): string | null => {
+    const t = typeof v === 'string' ? v.trim() : '';
+    return t ? t : null;
+  };
+
+  const sortedOrders = [...(params.orders ?? [])].sort(
+    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  );
+  const latestOrderPhoneByDeviceId = new Map<string, string>();
+  const latestOrderRoomByDeviceId = new Map<string, string>();
+  const latestOrderPhoneByRoom = new Map<string, string>();
+
+  for (const o of sortedOrders) {
+    const oPhone = nonEmpty(o.consumer_phone);
+    const oRoom = nonEmpty(o.consumer_room)?.toUpperCase() ?? null;
+    if (oPhone && !latestOrderPhoneByDeviceId.has(o.device_id)) {
+      latestOrderPhoneByDeviceId.set(o.device_id, oPhone);
+    }
+    if (oRoom && !latestOrderRoomByDeviceId.has(o.device_id)) {
+      latestOrderRoomByDeviceId.set(o.device_id, oRoom);
+    }
+    if (oPhone && oRoom && !latestOrderPhoneByRoom.has(oRoom)) {
+      latestOrderPhoneByRoom.set(oRoom, oPhone);
+    }
+  }
+
+  const requestPriority = (status: RetailerVerificationRequest['status']) =>
+    status === 'approved' ? 0 : status === 'pending' ? 1 : 2;
+  const sortedRequests = [...(params.retailerRequests ?? [])].sort((a, b) => {
+    const pDiff = requestPriority(a.status) - requestPriority(b.status);
+    if (pDiff !== 0) return pDiff;
+    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+  });
+  const latestRequestPhoneByRoom = new Map<string, string>();
+  for (const req of sortedRequests) {
+    const rRoom = nonEmpty(req.room_number)?.toUpperCase();
+    const rPhone = nonEmpty(req.phone_number);
+    if (rRoom && rPhone && !latestRequestPhoneByRoom.has(rRoom)) {
+      latestRequestPhoneByRoom.set(rRoom, rPhone);
+    }
+  }
+
+  const claimedRooms = new Set<string>();
+  for (const r of params.retailers) {
+    claimedRooms.add(r.room_number.trim().toUpperCase());
+  }
+  for (const c of params.consumers) {
+    const room = nonEmpty(c.room_number)?.toUpperCase();
+    if (room) claimedRooms.add(room);
+  }
 
   for (const r of params.retailers) {
+    const roomKey = r.room_number.trim().toUpperCase();
+    const resolvedPhone =
+      nonEmpty(r.phone_number) ??
+      latestOrderPhoneByRoom.get(roomKey) ??
+      latestRequestPhoneByRoom.get(roomKey) ??
+      null;
     const freezeReason = r.is_blocked
       ? r.blocked_reason || 'Blocked by Admin'
       : r.is_frozen
@@ -188,7 +252,7 @@ export function buildAdminAccountDirectory(params: {
       role: 'retailer',
       room_number: r.room_number,
       display_name: r.seller_name,
-      phone_number: r.phone_number ?? null,
+      phone_number: resolvedPhone,
       phone_verified_at: r.phone_verified_at ?? null,
       credit_balance_inr: r.credit_balance_inr,
       unpaid_dues_inr: r.unpaid_dues_inr,
@@ -210,12 +274,26 @@ export function buildAdminAccountDirectory(params: {
       : strikeFrozen
         ? 'Strike Frozen (24h)'
         : null;
+    let resolvedRoom = nonEmpty(c.room_number)?.toUpperCase() ?? null;
+    if (!resolvedRoom) {
+      const candidateOrderRoom = latestOrderRoomByDeviceId.get(c.device_id) ?? null;
+      if (candidateOrderRoom && !claimedRooms.has(candidateOrderRoom)) {
+        resolvedRoom = candidateOrderRoom;
+        claimedRooms.add(candidateOrderRoom);
+      }
+    }
+    const resolvedPhone =
+      nonEmpty(c.phone_number) ??
+      latestOrderPhoneByDeviceId.get(c.device_id) ??
+      (resolvedRoom ? latestOrderPhoneByRoom.get(resolvedRoom) : undefined) ??
+      (resolvedRoom ? latestRequestPhoneByRoom.get(resolvedRoom) : undefined) ??
+      null;
     entries.push({
       id: c.device_id,
       role: 'consumer',
-      room_number: c.room_number ?? null,
+      room_number: resolvedRoom,
       display_name: c.display_name || 'Buyer Account',
-      phone_number: c.phone_number ?? null,
+      phone_number: resolvedPhone,
       phone_verified_at: c.phone_verified_at ?? null,
       credit_balance_inr: 0,
       unpaid_dues_inr: 0,
@@ -376,7 +454,7 @@ export class HostelDropEngine {
       existingRetailer &&
       (!phoneNumber ||
         !existingRetailer.phone_number ||
-        existingRetailer.phone_number !== phoneNumber)
+        !phonesMatch(existingRetailer.phone_number, phoneNumber))
     ) {
       throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
     }
@@ -385,7 +463,7 @@ export class HostelDropEngine {
       existingConsumer &&
       (!phoneNumber ||
         !existingConsumer.phone_number ||
-        existingConsumer.phone_number !== phoneNumber)
+        !phonesMatch(existingConsumer.phone_number, phoneNumber))
     ) {
       throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
     }
@@ -462,7 +540,7 @@ export class HostelDropEngine {
           const existingConsumer = await store.getConsumerByRoom(roomNumber);
           if (
             existingConsumer &&
-            existingConsumer.phone_number !== phoneNumber
+            !phonesMatch(existingConsumer.phone_number, phoneNumber)
           ) {
             throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
           }
@@ -473,7 +551,7 @@ export class HostelDropEngine {
         }
         if (
           existingRetailer.phone_number &&
-          existingRetailer.phone_number !== phoneNumber
+          !phonesMatch(existingRetailer.phone_number, phoneNumber)
         ) {
           throw new EngineError('INVALID_INPUT', ROOM_NOT_AVAILABLE_MESSAGE);
         }
@@ -1164,6 +1242,52 @@ export class HostelDropEngine {
       order_id: orderId,
       letter: secretLetter,
     });
+
+    const existingPhoneOwner = await store.getConsumerByPhone(
+      normalizedConsumerPhone
+    );
+    const phoneInUseByOtherDevice =
+      Boolean(existingPhoneOwner) &&
+      existingPhoneOwner!.device_id !== consumer.device_id;
+
+    let linkedRoom = consumer.room_number ?? null;
+    if (!linkedRoom && normalizedConsumerRoom) {
+      const [retailerRoomOwner, consumerRoomOwner] = await Promise.all([
+        store.getRetailerByRoom(normalizedConsumerRoom),
+        store.getConsumerByRoom(normalizedConsumerRoom),
+      ]);
+      if (!retailerRoomOwner && !consumerRoomOwner) {
+        linkedRoom = normalizedConsumerRoom;
+      } else if (
+        consumerRoomOwner &&
+        consumerRoomOwner.device_id !== consumer.device_id &&
+        (!consumerRoomOwner.phone_number ||
+          !consumerRoomOwner.phone_number.trim()) &&
+        (!existingPhoneOwner ||
+          existingPhoneOwner.device_id === consumerRoomOwner.device_id)
+      ) {
+        await store.upsertConsumerDevice({
+          ...consumerRoomOwner,
+          phone_number: normalizedConsumerPhone,
+        });
+      }
+    }
+
+    const shouldSetPhoneOnDevice =
+      (!consumer.phone_number || !consumer.phone_number.trim()) &&
+      !phoneInUseByOtherDevice;
+    const shouldSetRoomOnDevice =
+      linkedRoom !== (consumer.room_number ?? null);
+
+    if (shouldSetPhoneOnDevice || shouldSetRoomOnDevice) {
+      await store.upsertConsumerDevice({
+        ...consumer,
+        phone_number: shouldSetPhoneOnDevice
+          ? normalizedConsumerPhone
+          : consumer.phone_number,
+        room_number: linkedRoom,
+      });
+    }
 
     return {
       order,
@@ -2258,11 +2382,14 @@ export class HostelDropEngine {
 
   async submitRetailerVerificationRequest(input: {
     room_number: string;
+    seller_name?: string;
     phone_number: string;
     reason?: string;
   }): Promise<RetailerVerificationRequest> {
     const roomNumber = normalizeRetailerApplicationRoom(input.room_number);
+    normalizeConsumerOrderPhone(input.phone_number);
     const phoneNumber = normalizePhoneNumber(input.phone_number);
+    const sellerName = (input.seller_name ?? '').trim();
     const reason = (input.reason ?? '').trim();
     const nowIso = toIso(this.nowMs());
 
@@ -2275,7 +2402,7 @@ export class HostelDropEngine {
       if (
         existingRetailer ||
         (existingRequest && existingRequest.status !== 'declined') ||
-        (existingConsumer && existingConsumer.phone_number !== phoneNumber)
+        (existingConsumer && !phonesMatch(existingConsumer.phone_number, phoneNumber))
       ) {
         throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
       }
@@ -2300,6 +2427,7 @@ export class HostelDropEngine {
       const request: RetailerVerificationRequest = {
         id: generateId('rreq'),
         room_number: roomNumber,
+        seller_name: sellerName || undefined,
         phone_number: phoneNumber,
         reason,
         status: 'pending',
@@ -2360,7 +2488,8 @@ export class HostelDropEngine {
       const existingConsumer = await store.getConsumerByRoom(req.room_number);
       if (
         existingRetailer ||
-        (existingConsumer && existingConsumer.phone_number !== req.phone_number)
+        (existingConsumer &&
+          !phonesMatch(existingConsumer.phone_number, req.phone_number))
       ) {
         throw new EngineError('INVALID_INPUT', ROOM_ID_ALREADY_EXISTS_MESSAGE);
       }
@@ -2377,7 +2506,7 @@ export class HostelDropEngine {
 
       const retailer: Retailer = {
         room_number: req.room_number,
-        seller_name: `Room ${req.room_number}`,
+        seller_name: req.seller_name?.trim() || `Room ${req.room_number}`,
         upi_id: '',
         phone_number: req.phone_number,
         phone_verified_at: nowIso,
@@ -2784,11 +2913,8 @@ export class HostelDropEngine {
 
       const hydrateOrder = async (order: Order): Promise<SellerOrderView> => {
         const items = await store.getOrderItems(order.id);
-        const maskedOrder: Order = isPendingOrderStatus(order.status)
-          ? { ...order, consumer_phone: null }
-          : order;
         return {
-          order: maskedOrder,
+          order,
           items,
           keypad_locked:
             order.is_flagged ||
@@ -2988,6 +3114,8 @@ export class HostelDropEngine {
         account_directory: buildAdminAccountDirectory({
           retailers: adminRetailers,
           consumers: sortedConsumers,
+          orders,
+          retailerRequests: sortedRequests,
           nowMs,
         }),
         flagged_orders: orderViews.filter((v) => v.order.is_flagged),
